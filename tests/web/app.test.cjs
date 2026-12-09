@@ -1857,6 +1857,8 @@ test("柱形与折线对齐：柱组中心落在同桶折线点的时间位置",
 
 test("账号池：添加账号表单复用登录流程，每行可删除凭据", async () => {
   const calls = [];
+  const deleteBodies = [];
+  const accountPath = "/app/data/workbuddy9.json";
   const f = fixture(async (url, options) => {
     const method = (options && options.method) || "GET";
     calls.push(method + " " + url);
@@ -1869,16 +1871,19 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
       return response(200, {id: "login-abc", status: "done", savedAs: "workbuddy4.json"});
     }
     if (url === "/admin/api/account-cancel") return response(200, {cancelled: true});
-    if (url === "/admin/api/account-delete") return response(200, {deleted: "workbuddy9.json"});
+    if (url === "/admin/api/account-delete") {
+      deleteBodies.push(JSON.parse(options.body));
+      return response(200, {deleted: "workbuddy9.json"});
+    }
     if (url === "/admin/api/status") return response(200, {gateway: {}, accounts: [], summary: {total: 0}});
     return response(200, {});
   });
   f.review.state.apiKey = "synthetic-admin";
   f.review.state.activeTab = "accounts";
 
-  f.review.renderAccounts([{path: "workbuddy9.json", state: "active", schedulingEnabled: true, edition: "cn"}]);
+  f.review.renderAccounts([{path: accountPath, state: "active", schedulingEnabled: true, edition: "cn"}]);
   const row = f.element("accountsTable").querySelector("tbody").innerHTML;
-  assert(row.includes('data-account-delete="workbuddy9.json"'), "每行必须有删除按钮并带出凭据名");
+  assert(row.includes('data-account-delete="' + accountPath + '"'), "删除按钮应保留账号行的完整路径");
 
   await f.review.openAddAccount();
   assert.equal(f.element("addFile").value, "workbuddy4.json");
@@ -1897,14 +1902,15 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
   let asked = "";
   const originalConfirm = f.window.confirm;
   f.window.confirm = function (msg) { asked = msg; return true; };
-  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => "workbuddy9.json"})}});
+  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => accountPath})}});
   f.window.confirm = originalConfirm;
   assert.match(asked, /workbuddy9\.json/, "删除前必须确认并指名凭据");
   assert(calls.indexOf("POST /admin/api/account-delete") > -1, "确认后必须提交删除请求");
+  assert.deepEqual(deleteBodies, [{file: accountPath}], "请求必须按选中的完整路径定位凭据");
 
   const deletesBefore = calls.filter(c => c === "POST /admin/api/account-delete").length;
   f.window.confirm = function () { return false; };
-  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => "workbuddy9.json"})}});
+  await f.review.accountRowActions({target: {closest: () => ({getAttribute: () => accountPath})}});
   f.window.confirm = originalConfirm;
   assert.equal(calls.filter(c => c === "POST /admin/api/account-delete").length, deletesBefore,
     "取消确认时不能提交删除");

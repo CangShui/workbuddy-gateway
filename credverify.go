@@ -68,16 +68,10 @@ func credentialIdentity(tokens StoredTokens) (accountID, realm string) {
 // verifyAccountUsable 用只读接口确认凭据是否还能取到账号数据。
 //
 // 返回 (true, nil)  凭据可用；
-// 返回 (false, nil) 上游明确拒绝（401 或正文明确登录失效），凭据已不可用；
-// 返回 (false, err) 无法判定（普通 403、网络、超时、上游 5xx），调用方不得据此销毁凭据。
-func verifyAccountUsable(ctx context.Context, auth StoredAuth) (bool, error) {
+// 返回 (false, nil) 上游明确说明凭据已不可用；
+// 返回 (false, err) 无法判定（普通 401/403、网络、超时、上游 5xx）。
+func verifyAccountUsable(ctx context.Context, auth StoredAuth, traceID string) (bool, error) {
 	registerCredentialSecrets(&auth)
-	traceID := newTraceID()
-	if state, ok := ctx.Value(debugRequestContextKey{}).(*debugRequestContext); ok {
-		state.mu.RLock()
-		traceID = state.traceID
-		state.mu.RUnlock()
-	}
 	log.Printf("[凭据校验] traceId=%s 阶段=只读校验开始 站点=%s 说明=确认账号接口是否可用，不写入凭据", traceID, auth.Edition)
 	if strings.TrimSpace(auth.Auth.AccessToken) == "" {
 		log.Printf("[凭据校验] traceId=%s 结果=无法判定 原因=缺少访问令牌 说明=未调用上游", traceID)
@@ -98,13 +92,11 @@ func verifyAccountUsable(ctx context.Context, auth StoredAuth) (bool, error) {
 	}
 	_, status, err := doJSONContext(ctx, cfg.HttpClient, http.MethodPost, prof.quotaSummaryURL(), headers, strings.NewReader("{}"))
 	if err != nil {
-		// 普通 403 可能只是权限不足或风控拒绝，不能据此确认 Token 失效。
-		// 仅修正只读凭据校验，不改变其他调用方的 403 停用规则。
-		if status == http.StatusUnauthorized || isAuthFailure(0, err.Error()) {
+		if isUpstreamJSONAuthFailure(status, err) {
 			log.Printf("[凭据校验] traceId=%s HTTP=%d 结果=不可用 原因=%v 说明=上游明确返回授权失效", traceID, status, err)
 			return false, nil // 上游明确拒绝：凭据确实不可用
 		}
-		log.Printf("[凭据校验] traceId=%s HTTP=%d 结果=无法判定 原因=%v 业务影响=不得仅凭此次结果销毁凭据", traceID, status, err)
+		log.Printf("[凭据校验] traceId=%s HTTP=%d 结果=无法判定 原因=%s 业务影响=不将本次响应判为登录失效", traceID, status, safeDebugError(err))
 		return false, fmt.Errorf("只读校验未完成 HTTP=%d", status)
 	}
 	log.Printf("[凭据校验] traceId=%s HTTP=%d 结果=可用 说明=已成功取到账号数据", traceID, status)
@@ -116,7 +108,7 @@ func verifyAccountUsable(ctx context.Context, auth StoredAuth) (bool, error) {
 //  2. 新访问令牌必须能取到账号数据，防止用「接口 200 但实际不可用」的凭据覆盖掉还能用的旧凭据。
 //
 // 校验接口本身不可用时按通过处理，避免因为校验抖动而拒绝掉有效的新凭据。
-func validateRefreshedCredential(path string, refreshed *StoredAuth, oldTokens StoredTokens) error {
+func validateRefreshedCredential(path string, refreshed *StoredAuth, oldTokens StoredTokens, trace string) error {
 	oldID, oldRealm := credentialIdentity(oldTokens)
 	newID, newRealm := credentialIdentity(refreshed.Auth)
 	identityNote := "凭据未携带可解析的账号声明，跳过一致性比对"
@@ -133,38 +125,18 @@ func validateRefreshedCredential(path string, refreshed *StoredAuth, oldTokens S
 
 	ctx, cancel := context.WithTimeout(context.Background(), credentialVerifyTimeout)
 	defer cancel()
-	usable, err := verifyAccountUsable(ctx, *refreshed)
+	usable, err := verifyAccountUsable(ctx, *refreshed, trace)
 	if err != nil {
-		log.Printf("[凭据校验] 账号=%s 阶段=覆盖前校验 结果=无法判定，按通过处理 一致性=%s 原因=%v 说明=刷新接口已成功，不因校验抖动丢弃新凭据",
-			path, identityNote, err)
+		log.Printf("[凭据校验] traceId=%s 账号=%s 阶段=覆盖前校验 结果=无法判定，按通过处理 一致性=%s 原因=%v 说明=刷新接口已成功，不因校验抖动丢弃新凭据",
+			trace, path, identityNote, err)
 		return nil
 	}
 	if !usable {
-		log.Printf("[凭据校验] 账号=%s 阶段=覆盖前校验 结果=不通过 一致性=%s 原因=新访问令牌取不到账号数据 业务影响=放弃本次覆盖，保留旧凭据继续使用",
-			path, identityNote)
+		log.Printf("[凭据校验] traceId=%s 账号=%s 阶段=覆盖前校验 结果=不通过 一致性=%s 原因=新访问令牌取不到账号数据 业务影响=放弃本次覆盖，保留旧凭据继续使用",
+			trace, path, identityNote)
 		return fmt.Errorf("新凭据取不到账号数据，拒绝覆盖旧凭据")
 	}
-	log.Printf("[凭据校验] 账号=%s 阶段=覆盖前校验 结果=通过 一致性=%s 只读校验=新访问令牌可取到账号数据 说明=允许覆盖旧凭据",
-		path, identityNote)
+	log.Printf("[凭据校验] traceId=%s 账号=%s 阶段=覆盖前校验 结果=通过 一致性=%s 只读校验=新访问令牌可取到账号数据 说明=允许覆盖旧凭据",
+		trace, path, identityNote)
 	return nil
-}
-
-// credentialStillUsableForDelete 判断一个即将被删除的凭据是否其实还能用。
-// 返回值 keep=true 表示应保留凭据文件。
-func credentialStillUsableForDelete(auth *StoredAuth) (keep bool, note string) {
-	if auth == nil || strings.TrimSpace(auth.Auth.AccessToken) == "" {
-		return false, "无访问令牌可校验，按已失效处理"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), credentialVerifyTimeout)
-	defer cancel()
-	usable, err := verifyAccountUsable(ctx, *auth)
-	switch {
-	case err != nil:
-		// 无法判定时保守保留：删除不可逆，宁可留一个失效文件。
-		return true, fmt.Sprintf("只读校验无法完成（%v），保守保留凭据", err)
-	case usable:
-		return true, "只读校验显示凭据仍可取到账号数据，保留凭据不删除"
-	default:
-		return false, "只读校验确认凭据已不可用"
-	}
 }

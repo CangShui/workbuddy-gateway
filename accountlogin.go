@@ -267,7 +267,7 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 				s.finish("failed", "保存凭据失败："+err.Error(), nil, "")
 				return
 			}
-			if err := ensureAccountLoaded(targetPath); err != nil {
+			if err := ensureAccountLoaded(targetPath, trace); err != nil {
 				log.Printf("[网页登录] traceId=%s 阶段=加入账号池 结果=失败 凭据=%s 原因=%v 业务影响=文件已写入，可在下次扫描时加载",
 					trace, filepath.Base(targetPath), err)
 			}
@@ -281,18 +281,19 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 }
 
 // ensureAccountLoaded 让刚写入的凭据立刻进入账号池，不依赖目录扫描是否覆盖该文件。
-func ensureAccountLoaded(path string) error {
-	if _, err := reloadAccountsResult(); err != nil {
-		return err
-	}
+func ensureAccountLoaded(path, trace string) error {
+	_, reloadErr := reloadAccountsResult(trace)
 	accountMu.Lock()
 	for _, acc := range accounts {
-		if acc.Path == path {
+		if resolved, err := filepath.Abs(acc.Path); err == nil && resolved == path {
 			accountMu.Unlock()
 			return nil
 		}
 	}
 	accountMu.Unlock()
+	if reloadErr != nil {
+		log.Printf("[账号新增] traceId=%s 凭据=%s 阶段=目录扫描 结果=部分失败 说明=单独加载刚保存的凭据 原因=%s", trace, filepath.Base(path), safeDebugError(reloadErr))
+	}
 	sa, err := loadAccountFile(path)
 	if err != nil {
 		return err
@@ -300,7 +301,7 @@ func ensureAccountLoaded(path string) error {
 	accountMu.Lock()
 	accounts = append(accounts, &Account{Path: path, Auth: sa, Edition: profileForEdition(sa.Edition).Key})
 	accountMu.Unlock()
-	log.Printf("[账号新增] 凭据=%s 结果=已加入账号池 说明=目录扫描未覆盖该文件时由网页新增流程直接补入", filepath.Base(path))
+	log.Printf("[账号新增] traceId=%s 凭据=%s 结果=已加入账号池 说明=目录扫描未覆盖该文件时由网页新增流程直接补入", trace, filepath.Base(path))
 	return nil
 }
 
@@ -311,29 +312,48 @@ func findLoginSession(id string) *loginSession {
 }
 
 // deleteAccountCredential 删除指定凭据文件（只认账号池里已有的那个路径）。
-func deleteAccountCredential(name string) (string, error) {
+func deleteAccountCredential(name, trace string) (string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || name != filepath.Base(name) {
+	if name == "" {
 		return "", errors.New("凭据名无效")
 	}
 	accountMu.Lock()
-	target, duplicates := "", 0
+	var exact string
+	var nameMatches []string
 	for _, acc := range accounts {
-		if filepath.Base(acc.Path) == name {
-			duplicates++
-			target = acc.Path
+		if acc.Path == name {
+			exact = acc.Path
+		}
+		if name == filepath.Base(acc.Path) {
+			nameMatches = append(nameMatches, acc.Path)
 		}
 	}
 	accountMu.Unlock()
-	if duplicates > 1 {
-		return "", errors.New("存在同名凭据，无法确定要删除哪一个")
-	}
+	target := exact
 	if target == "" {
-		return "", errors.New("账号不存在或已删除")
+		if name != filepath.Base(name) {
+			return "", errors.New("凭据路径不在账号池中")
+		}
+		if len(nameMatches) == 0 {
+			return "", errors.New("账号不存在或已删除")
+		}
+		target = nameMatches[0]
 	}
 	if !accountFileNamePattern.MatchString(filepath.Base(target)) {
 		return "", errors.New("凭据名不符合 workbuddy*.json，拒绝删除")
 	}
+	resolved, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("无法解析凭据路径：%w", err)
+	}
+	if exact == "" {
+		for _, p := range nameMatches[1:] {
+			if abs, err := filepath.Abs(p); err != nil || abs != resolved {
+				return "", errors.New("存在同名凭据，请指定账号池中的完整路径")
+			}
+		}
+	}
+	log.Printf("[账号删除] traceId=%s 阶段=匹配账号池 凭据=%s 结果=找到目标，开始检查文件", trace, target)
 	info, err := os.Lstat(target)
 	switch {
 	case err == nil:
@@ -344,20 +364,20 @@ func deleteAccountCredential(name string) (string, error) {
 			return "", fmt.Errorf("删除凭据失败：%w", err)
 		}
 	case errors.Is(err, os.ErrNotExist):
-		// 授权失效流程可能已经删掉了凭据文件，只在账号池里留下失效提示项。
+		// 凭据文件可能已不存在，只在账号池里留下失效提示项。
 		// 这种条目仍应允许用户从网页显式删除。
 	default:
 		return "", fmt.Errorf("凭据不可读取：%w", err)
 	}
 	if err := os.Remove(markerPath(target)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("[账号删除] 凭据=%s 失效标记清除失败：%v", filepath.Base(target), err)
+		log.Printf("[账号删除] traceId=%s 凭据=%s 失效标记清除失败：%v", trace, filepath.Base(target), err)
 	}
 	// 显式删除必须无条件移出账号池：热加载收敛会保留 Disabled 的失效提示项，
 	// 只删除凭据文件无法让网页和 CLI 里的条目消失。
 	accountMu.Lock()
 	kept := make([]*Account, 0, len(accounts))
 	for _, acc := range accounts {
-		if acc.Path == target {
+		if abs, err := filepath.Abs(acc.Path); err == nil && abs == resolved {
 			continue
 		}
 		kept = append(kept, acc)
@@ -369,11 +389,11 @@ func deleteAccountCredential(name string) (string, error) {
 		rrIndex = 0
 	}
 	accountMu.Unlock()
-	reloadAccountsResult()
+	_, _ = reloadAccountsResult(trace)
 	requestQuotaScan()
 	// 立即刷新状态快照，避免网页在下一次 3 秒快照前继续显示已删除账号。
 	if err := writeStatusSnapshot(); err != nil {
-		log.Printf("[账号删除] 凭据=%s 状态快照刷新失败：%v", filepath.Base(target), err)
+		log.Printf("[账号删除] traceId=%s 凭据=%s 状态快照刷新失败：%v", trace, filepath.Base(target), err)
 	}
 	return target, nil
 }
@@ -473,7 +493,9 @@ func handleWebUIAccountCancel(w http.ResponseWriter, r *http.Request) {
 
 // handleWebUIAccountDelete 删除指定凭据文件。
 func handleWebUIAccountDelete(w http.ResponseWriter, r *http.Request) {
+	trace := debugTraceID(r)
 	if r.Method != http.MethodPost {
+		log.Printf("[账号删除] traceId=%s 阶段=请求校验 结果=拒绝 原因=仅支持POST 返回状态码=405 业务影响=未修改凭据", trace)
 		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST")
 		return
 	}
@@ -481,11 +503,11 @@ func handleWebUIAccountDelete(w http.ResponseWriter, r *http.Request) {
 		File string `json:"file"`
 	}
 	if err := decodeAdminJSON(w, r, &input); err != nil {
+		log.Printf("[账号删除] traceId=%s 阶段=请求校验 结果=拒绝 原因=请求格式无效 返回状态码=400 业务影响=未修改凭据", trace)
 		writeJSONError(w, http.StatusBadRequest, "删除账号请求格式无效")
 		return
 	}
-	trace := debugTraceID(r)
-	target, err := deleteAccountCredential(input.File)
+	target, err := deleteAccountCredential(input.File, trace)
 	if err != nil {
 		log.Printf("[账号删除] traceId=%s 阶段=删除凭据 结果=失败 凭据=%s 原因=%v 返回状态码=400 业务影响=凭据与账号池均未变化",
 			trace, input.File, err)

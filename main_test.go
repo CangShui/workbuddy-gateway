@@ -610,22 +610,31 @@ func TestCheckinAccountCNAndSkipIntl(t *testing.T) {
 	}
 }
 
-// 验证授权失效识别（401/403 / invalid token / 登录过期等）
 func TestIsAuthFailure(t *testing.T) {
 	cases := []struct {
 		status int
 		body   string
 		want   bool
 	}{
-		{401, "{}", true},
-		{403, "{}", true},
+		{401, "{}", false},
+		{403, "", false},
+		{401, "<html>invalid token 12153</html>", false},
+		{401, `{"msg":"unauthorized","request_id":"12153"}`, false},
+		{403, `{"msg":"permission denied"}`, false},
+		{403, `{"code":11140,"msg":"content failed safety review"}`, false},
+		{401, `{"code":"12153"}`, true},
+		{200, `{"code":12153}`, true},
+		{400, `{"error":"invalid_grant"}`, true},
+		{401, `{"error":{"message":"Offline user session not found"}}`, true},
+		{403, `{"msg":"refresh token revoked"}`, true},
 		{400, `{"msg":"invalid token"}`, true},
-		{400, "unauthorized", true},
+		{400, "unauthorized", false},
 		{400, "登录已过期", true},
 		{400, "登录失效，请重新登录", true},
 		{400, "some other error", false},
 		{429, "频率限制", false},
 		{500, "{}", false},
+		{500, `{"msg":"invalid token"}`, false},
 	}
 	for _, c := range cases {
 		if got := isAuthFailure(c.status, c.body); got != c.want {
@@ -666,44 +675,6 @@ func TestNextAccountAllDisabled(t *testing.T) {
 		t.Fatal("expected error when all accounts disabled")
 	}
 	t.Logf("all-disabled error: %v", err)
-}
-
-// 验证 disableAccount：停止调度并写入失效标记。
-// 删除凭据需要「只读校验明确确认不可用」，测试环境没有 HTTP 客户端时应保守保留文件。
-func TestDisableAccount(t *testing.T) {
-	dir := t.TempDir()
-	authPath := dir + "/workbuddy-test.json"
-	// 写一个假的凭据文件
-	if err := os.WriteFile(authPath, []byte(`{"auth":{"accessToken":"x"}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	acc := &Account{Path: authPath, Auth: &StoredAuth{
-		Auth:    StoredTokens{AccessToken: "x"},
-		Account: StoredAccount{Nickname: "tester", UID: "uid-1"},
-	}}
-
-	disableAccount(acc, "令牌刷新失败 (HTTP 401): invalid token")
-
-	accountMu.Lock()
-	disabled := acc.Disabled
-	reason := acc.DisabledReason
-	accountMu.Unlock()
-	if !disabled {
-		t.Fatal("account should be marked disabled")
-	}
-	if reason == "" {
-		t.Fatal("disabled reason should be recorded")
-	}
-	// 无法确认凭据失效时必须保留文件：删除不可逆，误删只能重新登录。
-	if _, err := os.Stat(authPath); err != nil {
-		t.Fatalf("无法确认凭据失效时应保留凭据文件, stat err=%v", err)
-	}
-	// 失效标记文件应存在
-	if _, err := os.Stat(markerPath(authPath)); err != nil {
-		t.Fatalf("marker file should exist: %v", err)
-	}
-	t.Logf("disableAccount works: disabled=%v reason=%q", disabled, reason)
 }
 
 // 验证失效标记文件可被恢复为失效账号（Auth 为 nil），并提示重新登录

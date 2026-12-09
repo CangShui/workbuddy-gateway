@@ -51,12 +51,19 @@ func startScheduledTask(task string, next time.Time) (string, time.Time) {
 
 // 高频本地检查每分钟记录最近一次执行，状态变化/实际变更立即记录，避免日志按秒膨胀。
 func logFrequentTask(task, status, detail string, started, next time.Time, last *time.Time, previous *string, changed bool) {
-	now := time.Now()
-	if last.IsZero() || now.Sub(*last) >= time.Minute || *previous != status || changed {
+	if shouldLogFrequentTask(status, last, previous, changed) {
 		logScheduledTask(task, "completed", status, newTraceID(), started, next, detail)
+	}
+}
+
+func shouldLogFrequentTask(status string, last *time.Time, previous *string, changed bool) bool {
+	now := time.Now()
+	due := last.IsZero() || now.Sub(*last) >= time.Minute || *previous != status || changed
+	if due {
 		*last = now
 	}
 	*previous = status
+	return due
 }
 
 type runtimeFileConfig struct {

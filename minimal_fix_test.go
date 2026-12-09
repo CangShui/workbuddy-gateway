@@ -195,7 +195,7 @@ func TestMinimalVerify403IsNotAlwaysInvalid(t *testing.T) {
 		err    bool
 	}{
 		{"usable", 200, `{"code":0,"data":{}}`, true, false},
-		{"unauthorized", 401, `{"msg":"denied"}`, false, false},
+		{"unauthorized", 401, `{"msg":"denied"}`, false, true},
 		{"permission", 403, `{"code":40301,"msg":"permission denied"}`, false, true},
 		{"waf", 403, "request denied by risk control", false, true},
 		{"explicit invalid token", 403, `{"msg":"invalid token"}`, false, false},
@@ -205,18 +205,11 @@ func TestMinimalVerify403IsNotAlwaysInvalid(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			credTestServer(t, "", "", tc.status, tc.body)
 			auth := StoredAuth{Edition: "cn", Auth: StoredTokens{AccessToken: "synthetic-verify-access"}}
-			usable, err := verifyAccountUsable(context.Background(), auth)
+			usable, err := verifyAccountUsable(context.Background(), auth, "verify-test")
 			if usable != tc.usable || (err != nil) != tc.err {
 				t.Fatalf("usable=%v err=%v", usable, err)
 			}
-			keep, _ := credentialStillUsableForDelete(&auth)
-			if keep != (tc.usable || tc.err) {
-				t.Fatalf("delete safeguard keep=%v", keep)
-			}
 		})
-	}
-	if !isAuthFailure(http.StatusForbidden, "permission denied") {
-		t.Fatal("ordinary upstream 403 stop-account classification must stay unchanged")
 	}
 }
 
@@ -283,12 +276,12 @@ func TestMinimalLogRedactionPreservesDiagnostics(t *testing.T) {
 			}
 		}
 	}
-	rawErr := errors.New("code=12153 reason=invalid token; access_token=unknown-access traceId=trace-keep")
+	rawErr := errors.New(`{"code":12153,"msg":"invalid token","access_token":"unknown-access"}`)
 	before := rawErr.Error()
 	if got := safeDebugError(rawErr); strings.Contains(got, "unknown-access") || !strings.Contains(got, "invalid token") {
 		t.Fatalf("unsafe or unhelpful debug error: %q", got)
 	}
-	if rawErr.Error() != before || !isAuthFailure(0, rawErr.Error()) {
+	if rawErr.Error() != before || !isAuthFailure(http.StatusUnauthorized, rawErr.Error()) {
 		t.Fatal("log formatting changed business error classification")
 	}
 }

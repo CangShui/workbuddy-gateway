@@ -69,28 +69,6 @@ func TestNextKeepaliveTimePicksEarliestFutureHour(t *testing.T) {
 	}
 }
 
-func TestClassifyRefreshFailure(t *testing.T) {
-	for _, tc := range []struct {
-		name, body string
-		status     int
-		want       refreshFailureKind
-	}{
-		{"上游会话失效码", `{"code":12153,"msg":"Offline user session not found"}`, 401, refreshFailureSessionDead},
-		{"invalid_grant", `{"code":12153,"msg":"invalid_grant: Token is not active"}`, 401, refreshFailureSessionDead},
-		{"普通401", `{"code":10001,"msg":"unauthorized"}`, 401, refreshFailureTransient},
-		{"单独撤销提示", `{"msg":"refresh token revoked"}`, 401, refreshFailureSessionDead},
-		{"权限拒绝403", `{"code":10002,"msg":"permission denied"}`, 403, refreshFailureTransient},
-		{"服务端5xx", `{"code":500,"msg":"internal error"}`, 500, refreshFailureTransient},
-		{"网络错误无响应体", "", 0, refreshFailureTransient},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyRefreshFailure(tc.status, tc.body); got != tc.want {
-				t.Fatalf("got=%v want=%v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestJWTExpiryAndRefreshTokenExpiryFallback(t *testing.T) {
 	exp := time.Now().Add(48 * time.Hour).Truncate(time.Second)
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":` + itoa(int(exp.Unix())) + `,"typ":"Offline"}`))
@@ -190,7 +168,7 @@ func TestRefreshPersistsRenewalMetadata(t *testing.T) {
 	})
 	acc := newTestAccount(t, "old-access", "old-refresh")
 	before := time.Now()
-	if err := refreshAccountToken(acc, "单元测试"); err != nil {
+	if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err != nil {
 		t.Fatal(err)
 	}
 	got := acc.Auth.Auth
@@ -231,7 +209,7 @@ func TestRefreshPreservesExpiryWhenUpstreamOmitsExpiresIn(t *testing.T) {
 	})
 	acc := newTestAccount(t, "first-access", "refresh-token")
 	originalExpires := acc.Auth.Auth.ExpiresAt
-	if err := refreshAccountToken(acc, "单元测试"); err != nil {
+	if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err != nil {
 		t.Fatal(err)
 	}
 	if acc.Auth.Auth.ExpiresAt != originalExpires {
@@ -245,19 +223,21 @@ func TestRefreshPreservesExpiryWhenUpstreamOmitsExpiresIn(t *testing.T) {
 	}
 }
 
-func TestRefreshDisablesOnlyAfterConsecutiveFailures(t *testing.T) {
+func TestRepeatedUnconfirmedRefreshFailuresDoNotDisable(t *testing.T) {
 	chdirTemp(t)
-	// 普通 401（不含会话失效标志）：属于临时失败，不能一次就删凭据。
-	refreshTestServer(t, func(int) (int, string) {
-		return 401, `{"code":10001,"msg":"unauthorized"}`
+	refreshTestServer(t, func(call int) (int, string) {
+		if call == 2 {
+			return 401, `{"code":10001,"msg":"unauthorized"}`
+		}
+		return 401, `<html>401 Authorization Required; request 12153</html>`
 	})
 	acc := newTestAccount(t, "access", "refresh")
-	for i := 1; i < refreshDisableThreshold; i++ {
-		if err := refreshAccountToken(acc, "单元测试"); err == nil {
+	for i := 1; i <= 4; i++ {
+		if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err == nil {
 			t.Fatal("应返回错误")
 		}
-		if acc.Disabled {
-			t.Fatalf("第 %d 次失败就禁用账号，过于激进", i)
+		if acc.Disabled || acc.AuthInvalid {
+			t.Fatalf("第 %d 次临时失败错误停用了账号", i)
 		}
 		if acc.RefreshFailCount != i {
 			t.Fatalf("失败计数=%d want=%d", acc.RefreshFailCount, i)
@@ -266,11 +246,8 @@ func TestRefreshDisablesOnlyAfterConsecutiveFailures(t *testing.T) {
 			t.Fatalf("凭据文件不应被删除: %v", err)
 		}
 	}
-	if err := refreshAccountToken(acc, "单元测试"); err == nil {
-		t.Fatal("应返回错误")
-	}
-	if !acc.Disabled {
-		t.Fatalf("连续 %d 次失败后应判定登录态失效", refreshDisableThreshold)
+	if _, err := os.Stat(markerPath(acc.Path)); !os.IsNotExist(err) {
+		t.Fatal("临时失败不应写入失效标记")
 	}
 }
 
@@ -280,7 +257,7 @@ func TestSessionDeadSignalImmediatelyMarksLoginInvalidAndKeepsCredentials(t *tes
 		return 401, `{"code":12153,"msg":"invalid_grant: Token is not active"}`
 	})
 	acc := newTestAccount(t, "access", "refresh")
-	if err := refreshAccountToken(acc, "单元测试"); err == nil {
+	if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err == nil {
 		t.Fatal("应返回错误")
 	}
 	if !acc.Disabled || !acc.AuthInvalid {
@@ -309,13 +286,13 @@ func TestRefreshSuccessResetsFailureCounter(t *testing.T) {
 		return 200, `{"code":0,"data":{"accessToken":"ok-access","expiresIn":3600}}`
 	})
 	acc := newTestAccount(t, "access", "refresh")
-	if err := refreshAccountToken(acc, "单元测试"); err == nil {
+	if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err == nil {
 		t.Fatal("首次应失败")
 	}
 	if acc.RefreshFailCount != 1 {
 		t.Fatalf("失败计数=%d", acc.RefreshFailCount)
 	}
-	if err := refreshAccountToken(acc, "单元测试"); err != nil {
+	if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err != nil {
 		t.Fatal(err)
 	}
 	if acc.RefreshFailCount != 0 || acc.LastRefreshError != "" {

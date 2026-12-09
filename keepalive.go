@@ -31,9 +31,6 @@ const (
 	keepaliveCatchUpDelay = 90 * time.Second
 	// keepaliveOverdueAfter 距上次成功续期超过该时长即视为需要补跑。
 	keepaliveOverdueAfter = 20 * time.Hour
-	// refreshDisableThreshold 连续刷新失败多少次才判定登录态失效。
-	// 单次失败可能是上游抖动、风控或网络问题，一次就删凭据属于误杀。
-	refreshDisableThreshold = 3
 )
 
 // refreshFailureKind 区分「登录态真的没了」和「这次只是没成功」。
@@ -49,29 +46,6 @@ func (k refreshFailureKind) String() string {
 		return "登录态失效"
 	}
 	return "临时失败"
-}
-
-// sessionDeadMarkers 是上游明确表示「刷新令牌已不可用」的标志。
-// 只有命中这些标志才按登录态失效处理；普通 401/403 可能是权限或风控，
-// 需要连续多次失败才判定，避免一次抖动就删掉用户凭据。
-var sessionDeadMarkers = []string{
-	"12153",
-	"offline user session not found",
-	"invalid_grant",
-	"refresh token revoked",
-	"token is not active",
-	"refresh token failed",
-	"session not found",
-}
-
-func classifyRefreshFailure(status int, body string) refreshFailureKind {
-	low := strings.ToLower(body)
-	for _, marker := range sessionDeadMarkers {
-		if strings.Contains(low, marker) {
-			return refreshFailureSessionDead
-		}
-	}
-	return refreshFailureTransient
 }
 
 // hourList 解析 "-keepalive-hours 22" 或 "-keepalive-hours 10,22" 形式的本地小时列表。
@@ -375,7 +349,7 @@ func runKeepaliveOnce(trigger string, onlyOverdue bool) {
 		}
 		first = false
 
-		if err := refreshAccountToken(acc, "主动续期/"+trigger); err != nil {
+		if err := refreshAccountToken(acc, "主动续期/"+trigger, trace); err != nil {
 			failed++
 			accountMu.Lock()
 			isDisabled := acc.Disabled

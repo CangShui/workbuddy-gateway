@@ -83,7 +83,9 @@ func markAccountRestricted(r *http.Request, acc *Account, reqID uint64, model st
 				debugTraceID(r), reqID, err)
 		}
 	}
-	recordModelFailure(model, "account_restricted")
+	if model != "" {
+		recordModelFailure(model, "account_restricted")
+	}
 	debugEvent(r, "warn", "account_restricted", map[string]any{
 		"account_file": filepath.Base(marker.Path), "business_code": 11140,
 		"business_impact": "仅停止当前账号调度和本请求换号，保留凭据，不暂停其他账号或站点",

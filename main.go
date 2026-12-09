@@ -556,9 +556,10 @@ var (
 	currAuth   *StoredAuth
 	reqCounter uint64
 
-	accountMu sync.Mutex // 账号池保护锁
-	accounts  []*Account // 多账号池（单账号时长度为 1，行为与旧版完全一致）
-	rrIndex   int        // 轮询游标
+	accountMu           sync.Mutex        // 账号池保护锁
+	accounts            []*Account        // 多账号池（单账号时长度为 1，行为与旧版完全一致）
+	rrIndex             int               // 轮询游标
+	reloadParseFailures map[string]string // 上次扫描中每个凭据的解析错误，由 accountMu 保护
 
 	quotaScanTrigger = make(chan struct{}, 1)
 )
@@ -1195,11 +1196,11 @@ func accountFingerprint(st os.FileInfo) string {
 //
 // 返回本次是否发生变更。调用方需自行处理 accountMu 之外的快照刷新。
 func reloadAccounts() bool {
-	changed, _ := reloadAccountsResult()
+	changed, _ := reloadAccountsResult(newTraceID())
 	return changed
 }
 
-func reloadAccountsResult() (bool, error) {
+func reloadAccountsResult(trace string) (bool, error) {
 	accountMu.Lock()
 	defer accountMu.Unlock()
 	if cfg.AuthDir != "" || !cfg.AuthExplicit {
@@ -1214,7 +1215,19 @@ func reloadAccountsResult() (bool, error) {
 
 	changed := false
 	var failures []error
+	var parseFailures map[string]string
 	seen := make(map[string]bool)
+	recordParseFailure := func(path string, err error, detail string) {
+		failures = append(failures, errors.New(detail))
+		if parseFailures == nil {
+			parseFailures = make(map[string]string)
+		}
+		reason := err.Error()
+		if reloadParseFailures[path] != reason {
+			log.Printf("[Reload] traceId=%s 凭据=%s 阶段=解析 结果=失败 原因=%s 业务影响=%s", trace, path, reason, detail)
+		}
+		parseFailures[path] = reason
+	}
 
 	for _, p := range collectConfiguredAuthPaths() {
 		st, err := os.Stat(p)
@@ -1239,8 +1252,7 @@ func reloadAccountsResult() (bool, error) {
 			// 新凭据文件：加载并加入账号池（文件可能正在写入，失败则下轮重试）
 			sa, err := loadAccountFile(p)
 			if err != nil {
-				failures = append(failures, fmt.Errorf("新增凭据不可解析，等待下轮重试"))
-				log.Printf("[Reload] 凭据文件 %s 暂不可解析，下轮重试: %v", p, err)
+				recordParseFailure(p, err, "新增凭据不可解析，等待下轮重试")
 				continue
 			}
 			accounts = append(accounts, &Account{
@@ -1249,7 +1261,7 @@ func reloadAccountsResult() (bool, error) {
 				Edition:     profileForEdition(sa.Edition).Key,
 				fingerprint: fp,
 			})
-			log.Printf("[Reload] 发现新账号凭据 %s（%s），已自动加入账号池", p, profileForEdition(sa.Edition).Label)
+			log.Printf("[Reload] traceId=%s 发现新账号凭据 %s（%s），已自动加入账号池", trace, p, profileForEdition(sa.Edition).Label)
 			changed = true
 			continue
 		}
@@ -1261,9 +1273,8 @@ func reloadAccountsResult() (bool, error) {
 		// 内容变化：原地替换凭据（重新登录或手动更新）
 		sa, err := loadAccountFile(p)
 		if err != nil {
-			failures = append(failures, fmt.Errorf("已更新凭据不可解析，保留旧内容"))
 			// 不更新指纹，下一轮重试（正常写入窗口极短，几乎必在下轮成功）
-			log.Printf("[Reload] 凭据文件 %s 变更但暂不可解析，保留旧凭据: %v", p, err)
+			recordParseFailure(p, err, "已更新凭据不可解析，保留旧内容，下轮重试")
 			continue
 		}
 		recovered := existing.Disabled
@@ -1283,9 +1294,9 @@ func reloadAccountsResult() (bool, error) {
 		existing.fingerprint = fp
 		clearDisabledMarker(p)
 		if recovered {
-			log.Printf("[Reload] 账号 %s 重新登录成功，已自动恢复调度", p)
+			log.Printf("[Reload] traceId=%s 账号 %s 重新登录成功，已自动恢复调度", trace, p)
 		} else {
-			log.Printf("[Reload] 账号 %s 凭据已更新（热加载，无需重启）", p)
+			log.Printf("[Reload] traceId=%s 账号 %s 凭据已更新（热加载，无需重启）", trace, p)
 		}
 		changed = true
 	}
@@ -1294,7 +1305,7 @@ func reloadAccountsResult() (bool, error) {
 	kept := make([]*Account, 0, len(accounts))
 	for _, acc := range accounts {
 		if !seen[acc.Path] && !acc.Disabled {
-			log.Printf("[Reload] 凭据文件 %s 已删除，已移出账号池", acc.Path)
+			log.Printf("[Reload] traceId=%s 凭据文件 %s 已删除，已移出账号池", trace, acc.Path)
 			changed = true
 			continue
 		}
@@ -1306,6 +1317,7 @@ func reloadAccountsResult() (bool, error) {
 	} else {
 		rrIndex = 0
 	}
+	reloadParseFailures = parseFailures
 	return changed, errors.Join(failures...)
 }
 
@@ -1323,7 +1335,8 @@ func accountReloaderLoop() {
 	for tick := range ticker.C {
 		next := tick.Add(interval)
 		started := time.Now()
-		changed, err := reloadAccountsResult()
+		trace := newTraceID()
+		changed, err := reloadAccountsResult(trace)
 		if changed {
 			writeStatusSnapshot() // 立即刷新 monitor 状态文件
 			requestQuotaScan()
@@ -1342,7 +1355,9 @@ func accountReloaderLoop() {
 				status = "failed"
 			}
 		}
-		logFrequentTask("credential_reload", status, detail, started, next, &lastLogged, &previousStatus, changed)
+		if shouldLogFrequentTask(status, &lastLogged, &previousStatus, changed) {
+			logScheduledTask("credential_reload", "completed", status, trace, started, next, detail)
+		}
 	}
 }
 
@@ -1541,28 +1556,21 @@ func markModelQuotaBlocked(acc *Account, model, msg string) {
 	writeStatusSnapshot()
 }
 
-// disableAccount 将账号标记为失效（授权过期/撤销），禁止调度并删除凭据文件，
-// 同时写入持久化失效标记，便于控制台提示用户重新登录。
-func disableAccount(acc *Account, reason string) {
-	stopAccount(acc, reason, false)
-}
-
-// 明确的登录失效保留凭据；其他禁用仍执行原有的删除前校验。
-func stopAccount(acc *Account, reason string, authInvalid bool) {
+// markAccountLoginInvalid 停止调度并落盘失效状态，原凭据留待用户重新登录或显式删除。
+func markAccountLoginInvalid(acc *Account, reason, trace string) {
 	accountMu.Lock()
 	if acc.AuthInvalid {
 		accountMu.Unlock()
 		return
 	}
 	acc.Disabled = true
-	acc.AuthInvalid = authInvalid
+	acc.AuthInvalid = true
 	acc.DisabledReason = reason
 	acc.CooldownUntil = time.Time{}
 	path := acc.Path
 	nickname := ""
 	uid := ""
 	edition := ""
-	var authSnapshot *StoredAuth
 	if acc.Auth != nil {
 		nickname = acc.Auth.Account.Nickname
 		uid = acc.Auth.Account.UID
@@ -1570,45 +1578,27 @@ func stopAccount(acc *Account, reason string, authInvalid bool) {
 		acc.Nickname = nickname
 		acc.UID = uid
 		acc.Edition = edition
-		copied := *acc.Auth
-		authSnapshot = &copied
 	}
 	accountMu.Unlock()
 
-	// 写持久化失效标记（凭据删除后仍能在 status 中提示重新登录）
 	marker := disabledMarker{
 		Path:        path,
 		Reason:      reason,
 		DisabledAt:  time.Now().Unix(),
-		AuthInvalid: authInvalid,
+		AuthInvalid: true,
 		Nickname:    nickname,
 		UID:         uid,
 		Edition:     edition,
 	}
 	if data, err := json.MarshalIndent(marker, "", "  "); err == nil {
 		if werr := os.WriteFile(markerPath(path), data, 0o600); werr != nil {
-			log.Printf("[Auth] 账号 %s 失效标记写入失败: %v", path, werr)
+			log.Printf("[Auth] traceId=%s 账号=%s 阶段=保存登录失效标记 结果=失败 错误=%v 业务影响=当前进程已停止调度，重启后可能恢复调度", trace, path, werr)
 		}
 	}
-
-	if authInvalid {
-		log.Printf("[Auth] 账号 %s 登录失效，已立即停止调度；凭据保留，请重新登录", path)
-		writeStatusSnapshot()
-		return
+	log.Printf("[Auth] 账号 %s 登录失效，已立即停止调度；凭据保留，请重新登录 traceId=%s 判定依据=%s", path, trace, reason)
+	if err := writeStatusSnapshot(); err != nil {
+		log.Printf("[Auth] traceId=%s 账号=%s 阶段=刷新状态快照 结果=失败 错误=%v 业务影响=界面需等待下次刷新", trace, path, err)
 	}
-
-	// 删除凭据前先做一次只读校验：删除不可逆，只有确认凭据真的不可用才销毁。
-	if keep, note := credentialStillUsableForDelete(authSnapshot); keep {
-		log.Printf("[Auth] 账号 %s 已停止调度；%s；凭据文件保留在 %s（如需彻底移除请手动删除），重新登录会自动覆盖",
-			path, note, path)
-		writeStatusSnapshot()
-		return
-	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		log.Printf("[Auth] 账号 %s 凭据文件删除失败: %v", path, err)
-	}
-	log.Printf("[Auth] 账号 %s 授权失效，已禁止调度并删除凭据文件（删除前只读校验确认不可用）: %s", path, reason)
-	writeStatusSnapshot()
 }
 
 // loadDisabledMarkers 扫描失效标记文件，将其恢复为账号池中的失效账号（Auth 为 nil）。
@@ -1674,10 +1664,15 @@ func loadDisabledMarkers() {
 			}
 		}
 		// 凭据文件仍在时，标记负责把该账号重新置为失效（保留文件是为了可恢复）。
+		// 旧版网页登录可能把绝对路径写进标记，而自动发现使用相对路径。
+		markerTarget, markerErr := filepath.Abs(m.Path)
 		applied := false
 		for _, a := range accounts {
 			if a.Path != m.Path {
-				continue
+				loadedTarget, err := filepath.Abs(a.Path)
+				if markerErr != nil || err != nil || loadedTarget != markerTarget {
+					continue
+				}
 			}
 			a.Disabled = true
 			a.AuthInvalid = m.AuthInvalid
@@ -1712,27 +1707,6 @@ func clearDisabledMarker(path string) {
 	if err := os.Remove(mp); err != nil && !os.IsNotExist(err) {
 		log.Printf("[Auth] 失效标记清除失败 (%s): %v", mp, err)
 	}
-}
-
-// isAuthFailure 判断上游响应是否为授权失效（401/403 / invalid token / 登录过期等）。
-func isAuthFailure(statusCode int, body string) bool {
-	// 11140 还用于模型限流和内容审核，不能仅凭 HTTP 403 禁用并轮转账号。
-	if envelope := parseRestrictionEnvelope([]byte(body)); envelope != nil && envelope.usesCode() {
-		return envelope.restricted()
-	}
-	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-		return true
-	}
-	low := strings.ToLower(body)
-	if strings.Contains(low, "invalid token") ||
-		strings.Contains(low, "unauthorized") ||
-		strings.Contains(low, "登录已过期") ||
-		strings.Contains(low, "登录失效") ||
-		strings.Contains(low, "token 已失效") ||
-		strings.Contains(low, "authentication required") {
-		return true
-	}
-	return false
 }
 
 var resetTimeRe = regexp.MustCompile(`将在\s*(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s*(UTC[+-]\d+(?::\d{2})?)?`)
@@ -1815,7 +1789,7 @@ func isQuotaExhausted(statusCode int, body string) bool {
 
 // ensureValidTokenFor 对指定账号检查并刷新令牌（多账号版）。
 // 失效账号（Disabled 或 Auth 为 nil）直接跳过，不参与调度。
-func ensureValidTokenFor(acc *Account) error {
+func ensureValidTokenFor(acc *Account, trace string) error {
 	if acc == nil {
 		return nil
 	}
@@ -1832,13 +1806,14 @@ func ensureValidTokenFor(acc *Account) error {
 	}
 	now := time.Now()
 	if now.Unix() > expiresAt-900 {
-		log.Printf("[Auth] 账号 %s Token 需要续期，当前过期时间=%s，刷新阈值=过期前15分钟，开始调用上游刷新接口", acc.Path, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
-		if err := doRefreshTokenFor(acc); err != nil {
+		log.Printf("[Auth] traceId=%s 账号 %s Token 需要续期，当前过期时间=%s，刷新阈值=过期前15分钟，开始调用上游刷新接口", trace, acc.Path, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
+		if err := refreshAccountToken(acc, "按需续期", trace); err != nil {
 			accountMu.Lock()
 			isDisabled := acc.Disabled
 			accountMu.Unlock()
 			if !isDisabled {
-				markCooldown(acc, now.Add(time.Minute), "Token 自动续期失败: "+err.Error())
+				markCooldown(acc, now.Add(time.Minute), "Token 自动续期失败: "+safeDebugError(err))
+				log.Printf("[Auth] traceId=%s 账号=%s 阶段=按需续期 结果=暂时失败 业务影响=本轮跳过该账号，账号短暂冷却，原凭据保留", trace, acc.Path)
 			}
 			return err
 		}
@@ -1875,15 +1850,14 @@ func doRefreshToken(sa *StoredAuth) error {
 
 // doRefreshTokenFor 刷新指定账号的令牌并保存回其凭据文件（多账号版）。
 func doRefreshTokenFor(acc *Account) error {
-	return refreshAccountToken(acc, "按需续期")
+	return refreshAccountToken(acc, "按需续期", newTraceID())
 }
 
 // refreshAccountToken 刷新指定账号的登录凭据并原子写回。
 //
-// 失败分两档处理：命中上游「登录态失效」标志（如 12153 / invalid_grant）或连续失败
-// 达到 refreshDisableThreshold 次，才禁用账号；普通网络错误、5xx 以及未命中标志的
+// 只有上游明确确认会话失效才停止调度。普通网络错误、5xx 以及未命中标志的
 // 401/403 只累计计数并保留原凭据，避免一次抖动就删掉用户凭据。
-func refreshAccountToken(acc *Account, reason string) error {
+func refreshAccountToken(acc *Account, reason, trace string) error {
 	if acc == nil {
 		return fmt.Errorf("无法刷新：账号缺少 RefreshToken 或已失效")
 	}
@@ -1899,7 +1873,7 @@ func refreshAccountToken(acc *Account, reason string) error {
 	}
 	if reason == "按需续期" && time.Now().Unix() <= acc.Auth.Auth.ExpiresAt-900 {
 		accountMu.Unlock()
-		log.Printf("[Auth] 账号 %s 按需续期跳过：等待期间其他请求已完成刷新，继续使用有效凭据", acc.Path)
+		log.Printf("[Auth] traceId=%s 账号 %s 按需续期跳过：等待期间其他请求已完成刷新，继续使用有效凭据", trace, acc.Path)
 		return nil
 	}
 	refreshed := *acc.Auth
@@ -1908,35 +1882,35 @@ func refreshAccountToken(acc *Account, reason string) error {
 	oldExpiresAt := refreshed.Auth.ExpiresAt
 	accountMu.Unlock()
 
-	log.Printf("[Auth] 账号 %s 开始刷新 Token，触发方式=%s，站点=%s，刷新前访问令牌过期时间=%s",
-		path, reason, profileForEdition(refreshed.Edition).Label, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"))
+	log.Printf("[Auth] traceId=%s 账号 %s 开始刷新 Token，触发方式=%s，站点=%s，刷新前访问令牌过期时间=%s",
+		trace, path, reason, profileForEdition(refreshed.Edition).Label, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"))
 	status, err := refreshTokenPayload(&refreshed)
 	if err != nil {
-		kind := classifyRefreshFailure(status, err.Error())
+		kind := refreshFailureTransient
+		if isUpstreamJSONAuthFailure(status, err) {
+			kind = refreshFailureSessionDead
+		}
 		summary := refreshFailureSummary(kind, status, err)
 		count := recordRefreshFailure(acc, summary)
 		if kind == refreshFailureSessionDead {
-			stopAccount(acc, "上游拒绝续期：登录失效，请重新登录", true)
-		} else if count >= refreshDisableThreshold {
-			log.Printf("[Auth] 账号 %s 判定登录态失效，已停止调度并写入失效标记；连续失败=%d 判定依据=%s", path, count, summary)
-			disableAccount(acc, fmt.Sprintf("令牌刷新连续失败 %d 次: %s", count, summary))
+			markAccountLoginInvalid(acc, "上游拒绝续期：登录失效，请重新登录", trace)
 		} else {
-			log.Printf("[Auth] 账号 %s Token 刷新失败，旧凭据未覆盖；连续失败=%d/%d 判定=%s 业务影响=本次未续期，账号仍可用到访问令牌过期，稍后自动重试",
-				path, count, refreshDisableThreshold, summary)
+			log.Printf("[Auth] traceId=%s 账号=%s 阶段=刷新凭据 结果=临时失败 连续失败=%d 判定=%s 业务影响=未停用账号，保留原凭据等待后续续期",
+				trace, path, count, summary)
 		}
 		return err
 	}
 	// 覆盖前校验：新凭据必须仍属于同一账号且确实可用，否则保留旧凭据不覆盖。
-	if err := validateRefreshedCredential(path, &refreshed, oldTokens); err != nil {
+	if err := validateRefreshedCredential(path, &refreshed, oldTokens, trace); err != nil {
 		accountMu.Lock()
 		acc.LastRefreshError = "新凭据未通过覆盖前校验: " + err.Error()
 		accountMu.Unlock()
-		log.Printf("[Auth] 账号 %s 新凭据未通过覆盖前校验，已放弃本次覆盖并保留原凭据；原因=%v 业务影响=账号继续使用原凭据，不销毁、不降级",
-			path, err)
+		log.Printf("[Auth] traceId=%s 账号 %s 新凭据未通过覆盖前校验，已放弃本次覆盖并保留原凭据；原因=%v 业务影响=账号继续使用原凭据，不销毁、不降级",
+			trace, path, err)
 		return err
 	}
 	if err := saveAuthTo(path, &refreshed); err != nil {
-		log.Printf("[Auth] 账号 %s Token 已从上游刷新，但写回凭据失败，内存与磁盘均保留旧凭据: %v", path, err)
+		log.Printf("[Auth] traceId=%s 账号 %s Token 已从上游刷新，但写回凭据失败，内存与磁盘均保留旧凭据: %v", trace, path, err)
 		return fmt.Errorf("写回凭据失败: %w", err)
 	}
 	fingerprint := ""
@@ -1958,8 +1932,8 @@ func refreshAccountToken(acc *Account, reason string) error {
 		log.Printf("[Auth] 账号 %s 刷新成功但访问令牌期限未顺延（%s -> %s），该账号可能已接近登录态上限，建议留意是否需要重新登录",
 			path, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"), time.Unix(newExpiresAt, 0).Format("2006-01-02 15:04:05"))
 	}
-	log.Printf("[Auth] 账号 %s Token 刷新成功，访问令牌过期时间由 %s 更新为 %s，触发方式=%s，凭据已安全写回",
-		path, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"), time.Unix(newExpiresAt, 0).Format("2006-01-02 15:04:05"), reason)
+	log.Printf("[Auth] traceId=%s 账号 %s Token 刷新成功，访问令牌过期时间由 %s 更新为 %s，触发方式=%s，凭据已安全写回",
+		trace, path, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"), time.Unix(newExpiresAt, 0).Format("2006-01-02 15:04:05"), reason)
 	writeStatusSnapshot()
 	return nil
 }
@@ -3012,8 +2986,8 @@ func renderAccountTable(accs []accountSnapshot) string {
 		}
 	}
 	for _, a := range accs {
-		if a.RefreshFailCount > 0 {
-			b.WriteString(fmt.Sprintf("\n! %s 续期连续失败 %d 次，可能需要重新登录。", filepath.Base(a.Path), a.RefreshFailCount))
+		if a.RefreshFailCount > 0 && a.State != "auth_invalid" {
+			b.WriteString(fmt.Sprintf("\n! %s 续期连续失败 %d 次，将继续尝试续期。", filepath.Base(a.Path), a.RefreshFailCount))
 		}
 	}
 	return b.String()
@@ -3245,7 +3219,7 @@ func runServe() {
 			if acc.Disabled || acc.Auth == nil {
 				continue
 			}
-			_ = ensureValidTokenFor(acc)
+			_ = ensureValidTokenFor(acc, newTraceID())
 		}
 	}
 
@@ -3420,7 +3394,7 @@ func backgroundTokenRefresher() {
 		accountMu.Unlock()
 		failed := 0
 		for _, acc := range accs {
-			if err := ensureValidTokenFor(acc); err != nil {
+			if err := ensureValidTokenFor(acc, newTraceID()); err != nil {
 				failed++
 				log.Printf("[BackgroundAuth] 账号 %s 自动检查/续期令牌异常: %v", acc.Path, err)
 			}
@@ -3572,7 +3546,7 @@ func authMiddleware(next http.Handler) http.Handler {
 // 路由处理: /v1/chat/completions (支持任意 model 透传)
 // -----------------------------------------------------------------------------
 
-// upstreamChat 完成「多账号轮询 + 429 冷却代偿 + 授权失效禁用 + 单账号串行」的上游调度。
+// upstreamChat 完成多账号轮询、限流代偿和登录失效判定。
 // 成功时返回 200 响应（调用方负责关闭 Body）与命中的账号/站点；失败时函数内部已写回
 // 错误响应并返回 ok=false。Chat Completions 与 Responses 两个入口共用此逻辑。
 func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelName string, upstreamBytes []byte, startTime time.Time) (*http.Response, *Account, *upstreamProfile, bool) {
@@ -3595,7 +3569,15 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 	}
 
 	var lastRateErr string
-	var lastAuthErr string
+	var lastAccountErr string
+	var lastUnconfirmedStatus int
+	writeUnconfirmedRejection := func() {
+		recordModelFailure(modelName, "upstream_rejected")
+		log.Printf("[模型鉴权判定] traceId=%s requestId=%d HTTP=%d 结果=没有候选账号成功，返回上游拒绝 业务影响=不将未确认的拒绝记为登录失效",
+			traceID, reqID, lastUnconfirmedStatus)
+		writeUpstreamError(w, r, lastUnconfirmedStatus, "upstream_rejected",
+			fmt.Sprintf("上游拒绝请求（HTTP %d），未确认登录失效", lastUnconfirmedStatus))
+	}
 	attempted := make(map[*Account]bool, poolSize)
 	for attempt := 0; attempt < poolSize; attempt++ {
 		acc, selection, err := nextAccountForModel(modelName, attempted)
@@ -3609,10 +3591,14 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 				writeUpstreamError(w, r, http.StatusForbidden, "model_account_disabled", fmt.Sprintf("模型 %s 没有可用的凭据文件：已被账号黑白名单禁用", modelName))
 				return nil, nil, nil, false
 			}
+			if lastUnconfirmedStatus != 0 {
+				writeUnconfirmedRejection()
+				return nil, nil, nil, false
+			}
 			// 所有账号均不可用（冷却或失效）
 			msg := fmt.Sprintf("无可用账号: %v", err)
-			if lastAuthErr != "" {
-				msg += " | 最近一次授权失效: " + truncate(lastAuthErr, 200)
+			if lastAccountErr != "" {
+				msg += " | 最近一次账号不可用: " + lastAccountErr
 			}
 			if lastRateErr != "" {
 				msg += " | 最近一次频率限制: " + truncate(lastRateErr, 200)
@@ -3652,9 +3638,9 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 			writeUpstreamError(w, r, http.StatusServiceUnavailable, "concurrent_wait_canceled", "等待模型并发名额时请求已取消，未发送上游")
 			return nil, nil, nil, false
 		}
-		if err := ensureValidTokenFor(acc); err != nil {
+		if err := ensureValidTokenFor(acc, traceID); err != nil {
 			releaseSlot()
-			lastAuthErr = err.Error()
+			lastAccountErr = "本次无法完成凭据续期"
 			continue
 		}
 		if !tryAccountLockWithContext(r.Context(), acc.lock.TryRLock) {
@@ -3672,7 +3658,7 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 		if disabled {
 			acc.lock.RUnlock()
 			releaseSlot()
-			lastAuthErr = disabledReason
+			lastAccountErr = truncate(disabledReason, 200)
 			continue
 		}
 
@@ -3753,7 +3739,8 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 				continue
 			}
 
-			if isRateLimited(resp.StatusCode, errStr) {
+			authRejection := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+			if (!authRejection || json.Valid(errBody)) && isRateLimited(resp.StatusCode, errStr) {
 				// 429 频率限制：解析重置时间并屏蔽该账号，交由其他账号代偿
 				until, ok := parseResetTime(errStr)
 				if !ok {
@@ -3765,11 +3752,16 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 			}
 
 			if isAuthFailure(resp.StatusCode, errStr) {
-				// 授权失效（401/403 / token 无效 / 登录过期）：禁用该账号并删除凭据文件，
-				// 自动改用下一个可用账号，控制台提示用户重新登录
-				disableAccount(acc, fmt.Sprintf("上游鉴权失败 (HTTP %d): %s", resp.StatusCode, truncate(errStr, 200)))
-				lastAuthErr = errStr
-				continue // 尝试下一个账号
+				lastAccountErr = fmt.Sprintf("上游确认登录失效（HTTP %d），请重新登录", resp.StatusCode)
+				markAccountLoginInvalid(acc, lastAccountErr, traceID)
+				continue
+			}
+			// 非账号风控的 11140（如内容审核）保持原样返回，不应通过换号重试。
+			if authRejection && !parseRestrictionEnvelope(errBody).usesCode() {
+				lastUnconfirmedStatus = resp.StatusCode
+				log.Printf("[模型鉴权判定] traceId=%s requestId=%d 账号=%s HTTP=%d 结果=未确认登录失效 业务影响=仅本请求跳过该账号，凭据与调度状态不变",
+					traceID, reqID, acc.Path, resp.StatusCode)
+				continue
 			}
 
 			recordModelFailure(modelName, modelStatusFromError(resp.StatusCode, errStr))
@@ -3789,7 +3781,15 @@ func upstreamChat(w http.ResponseWriter, r *http.Request, reqID uint64, modelNam
 		return resp, acc, prof, true
 	}
 
-	// 理论上不可达（poolSize 次尝试后未成功即已在循环内返回）
+	if lastUnconfirmedStatus != 0 {
+		writeUnconfirmedRejection()
+		return nil, nil, nil, false
+	}
+	if lastAccountErr != "" {
+		recordModelFailure(modelName, "无可用账号")
+		writeUpstreamError(w, r, http.StatusServiceUnavailable, "no_available_account", lastAccountErr)
+		return nil, nil, nil, false
+	}
 	recordModelFailure(modelName, "all_cooldown")
 	debugEvent(r, "warn", "request_rejected_all_cooldown", map[string]any{
 		"status_code":     http.StatusTooManyRequests,
@@ -4386,17 +4386,24 @@ func doJSONContext(ctx context.Context, client *http.Client, method, fullURL str
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 400 {
-		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream %d: %s", resp.StatusCode, string(raw))
+		return nil, resp.StatusCode, &upstreamJSONError{body: raw, message: fmt.Sprintf("http_error: upstream %d: %s", resp.StatusCode, raw)}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("解析上游 JSON 失败: %w", err)
 	}
 	if env.Code != 0 {
-		return nil, resp.StatusCode, fmt.Errorf("code=%d msg=%s", env.Code, env.Msg)
+		return nil, resp.StatusCode, &upstreamJSONError{body: raw, message: fmt.Sprintf("code=%d msg=%s", env.Code, env.Msg)}
 	}
 	return env.Data, resp.StatusCode, nil
 }
+
+type upstreamJSONError struct {
+	body    json.RawMessage
+	message string
+}
+
+func (e *upstreamJSONError) Error() string { return e.message }
 
 // -----------------------------------------------------------------------------
 // 流式聚合与格式清理

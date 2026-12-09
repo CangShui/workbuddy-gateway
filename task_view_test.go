@@ -278,7 +278,7 @@ func TestCredentialScanAndSnapshotErrorsReported(t *testing.T) {
 	isolateAdminFeatures(t)
 	cfg.AuthDir = filepath.Join(t.TempDir(), "missing")
 	accounts = []*Account{{Path: "keep.json"}}
-	if changed, err := reloadAccountsResult(); err == nil || changed || len(accounts) != 1 {
+	if changed, err := reloadAccountsResult("reload-test"); err == nil || changed || len(accounts) != 1 {
 		t.Fatal("目录失败应保留账号并返回错误")
 	}
 	accounts = nil

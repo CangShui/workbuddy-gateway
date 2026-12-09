@@ -62,16 +62,16 @@ func TestDeleteAccountCredentialGuardsAndRemoval(t *testing.T) {
 	accountMu.Lock()
 	accounts = append(accounts, &Account{Path: filepath.Join(dir, "workbuddy9.json"), Auth: &StoredAuth{}})
 	accountMu.Unlock()
-	if _, err := deleteAccountCredential("workbuddy9.json"); err == nil {
+	if _, err := deleteAccountCredential("workbuddy9.json", "delete-test"); err == nil {
 		t.Fatal("目录必须被拒绝，不能递归删除")
 	}
 
 	for _, bad := range []string{"", "../x.json", "other.json", "missing.json"} {
-		if _, err := deleteAccountCredential(bad); err == nil {
+		if _, err := deleteAccountCredential(bad, "delete-test"); err == nil {
 			t.Fatalf("应拒绝删除: %q", bad)
 		}
 	}
-	if _, err := deleteAccountCredential("workbuddy7.json"); err != nil {
+	if _, err := deleteAccountCredential("workbuddy7.json", "delete-test"); err != nil {
 		t.Fatalf("正常删除失败: %v", err)
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
@@ -108,7 +108,7 @@ func TestDeleteAccountCredentialRemovesDisabledPhantom(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := deleteAccountCredential("workbuddy9.json"); err != nil {
+	if _, err := deleteAccountCredential("workbuddy9.json", "delete-test"); err != nil {
 		t.Fatalf("删除失效账号失败: %v", err)
 	}
 	accountMu.Lock()

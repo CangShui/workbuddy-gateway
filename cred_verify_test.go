@@ -104,7 +104,7 @@ func TestRefreshCommitsOnlyVerifiedCredential(t *testing.T) {
 			acc := newVerifiedTestAccount(t, "user-A")
 			oldAccess := acc.Auth.Auth.AccessToken
 
-			err := refreshAccountToken(acc, "单元测试")
+			err := refreshAccountToken(acc, "单元测试", "refresh-test")
 
 			var onDisk StoredAuth
 			raw, readErr := os.ReadFile(acc.Path)
@@ -156,7 +156,7 @@ func TestOverwriteVerificationIsObservable(t *testing.T) {
 	log.SetOutput(&buf)
 	defer log.SetOutput(oldWriter)
 
-	if err := refreshAccountToken(acc, "单元测试"); err != nil {
+	if err := refreshAccountToken(acc, "单元测试", "refresh-test"); err != nil {
 		t.Fatal(err)
 	}
 	log.SetOutput(oldWriter)
@@ -171,7 +171,7 @@ func TestOverwriteVerificationIsObservable(t *testing.T) {
 	acc2 := newVerifiedTestAccount(t, "user-A")
 	buf.Reset()
 	log.SetOutput(&buf)
-	if err := refreshAccountToken(acc2, "单元测试"); err == nil {
+	if err := refreshAccountToken(acc2, "单元测试", "refresh-test"); err == nil {
 		t.Fatal("账号不一致时应拒绝覆盖")
 	}
 	log.SetOutput(oldWriter)
@@ -190,6 +190,8 @@ func TestVerifyAccountUsableDistinguishesDeadFromUnknown(t *testing.T) {
 	}{
 		{"可用", 200, `{"code":0,"data":{}}`, true, false},
 		{"明确失效401", 401, `{"code":12153,"msg":"invalid_grant"}`, false, false},
+		{"HTML401无法确认失效", 401, `<html>Authorization Required</html>`, false, true},
+		{"空响应403无法确认失效", 403, "", false, true},
 		{"权限或风控403无法确认失效", 403, `{"code":10002,"msg":"forbidden"}`, false, true},
 		{"明确令牌无效403", 403, `{"code":10002,"msg":"invalid token"}`, false, false},
 		{"无法判定500", 500, `{"code":500,"msg":"oops"}`, false, true},
@@ -205,64 +207,15 @@ func TestVerifyAccountUsableDistinguishesDeadFromUnknown(t *testing.T) {
 			profileCN.Origin, cfg.HttpClient = server.URL, server.Client()
 			defer func() { profileCN.Origin, cfg.HttpClient = oldOrigin, oldClient }()
 
-			usable, err := verifyAccountUsable(t.Context(), StoredAuth{Auth: StoredTokens{AccessToken: "token"}})
+			usable, err := verifyAccountUsable(t.Context(), StoredAuth{Auth: StoredTokens{AccessToken: "token"}}, "verify-test")
 			if usable != tc.wantUsable || (err != nil) != tc.wantErr {
 				t.Fatalf("usable=%v err=%v want usable=%v err=%v", usable, err, tc.wantUsable, tc.wantErr)
 			}
 		})
 	}
 	// 缺少令牌时不得发起请求，也不得判定为可用。
-	if usable, err := verifyAccountUsable(t.Context(), StoredAuth{}); usable || err == nil {
+	if usable, err := verifyAccountUsable(t.Context(), StoredAuth{}, "verify-test"); usable || err == nil {
 		t.Fatal("缺少访问令牌应返回不可用且带原因")
-	}
-}
-
-func TestDisableAccountKeepsOrDeletesBasedOnVerification(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		status      int
-		body        string
-		wantDeleted bool
-	}{
-		{"凭据仍可用则保留", 200, `{"code":0,"data":{}}`, false},
-		{"无法判定则保守保留", 500, `{"code":500,"msg":"oops"}`, false},
-		{"普通403保留文件但仍停止调度", 403, `{"code":10002,"msg":"forbidden"}`, false},
-		{"明确令牌无效403才删除", 403, `{"code":10002,"msg":"invalid token"}`, true},
-		{"确认失效才删除", 401, `{"code":12153,"msg":"invalid_grant"}`, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			chdirTemp(t)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer still-valid" {
-					t.Error("缺少鉴权头")
-				}
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(tc.body))
-			}))
-			defer server.Close()
-			oldOrigin, oldClient := profileCN.Origin, cfg.HttpClient
-			profileCN.Origin, cfg.HttpClient = server.URL, server.Client()
-			defer func() { profileCN.Origin, cfg.HttpClient = oldOrigin, oldClient }()
-
-			authPath := filepath.Join(t.TempDir(), "workbuddy-test.json")
-			if err := os.WriteFile(authPath, []byte(`{"auth":{"accessToken":"still-valid"}}`), 0600); err != nil {
-				t.Fatal(err)
-			}
-			acc := &Account{Path: authPath, Auth: &StoredAuth{Auth: StoredTokens{AccessToken: "still-valid"}}}
-
-			disableAccount(acc, "测试")
-
-			if !acc.Disabled {
-				t.Fatal("无论是否删除都应停止调度")
-			}
-			_, statErr := os.Stat(authPath)
-			if deleted := os.IsNotExist(statErr); deleted != tc.wantDeleted {
-				t.Fatalf("deleted=%v want=%v", deleted, tc.wantDeleted)
-			}
-			if _, err := os.Stat(markerPath(authPath)); err != nil {
-				t.Fatalf("失效标记应始终写入: %v", err)
-			}
-		})
 	}
 }
 
