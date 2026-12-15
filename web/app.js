@@ -1158,7 +1158,7 @@
       kvRow("快照更新", fmtTime(data.updatedAt)));
 
     renderAccounts(data.accounts || []);
-    if (data.stale) showAlert("状态快照超过 15 秒未更新，当前展示的是上次数据，请检查网关状态。",
+    if (data.stale) showAlert("状态快照超过 15 秒未成功检查，当前展示的是上次数据，请检查网关状态。",
       false, "/admin/api/status");
   }
 

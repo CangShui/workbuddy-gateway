@@ -42,12 +42,11 @@ func logWriteOffset() (string, int64) {
 
 // recordAccountAlertMarks 在状态变化时写一条普通日志，并把当前异常记成快照用的精简标记。
 // 返回按凭据路径分组的标记，供 writeStatusSnapshot 一并落盘。
-func recordAccountAlertMarks(accs []accountSnapshot, now int64) map[string][]accountAlertMark {
+func recordAccountAlertMarks(accs []accountSnapshot, now int64, trace string) map[string][]accountAlertMark {
 	accountAlertMarks.Lock()
 	defer accountAlertMarks.Unlock()
 	next := make(map[string]string, len(accs))
 	current := map[string]accountAlertMark{}
-	trace := newTraceID()
 	for _, acc := range accs {
 		kinds := accountAlertKinds(acc)
 		signature := acc.UID + "\x00" + acc.State + "\x00" + strings.Join(kinds, ",")
@@ -87,6 +86,9 @@ func recordAccountAlertMarks(accs []accountSnapshot, now int64) map[string][]acc
 	for key, mark := range current {
 		path := key[:strings.Index(key, "\x00")]
 		out[path] = append(out[path], mark)
+	}
+	for _, marks := range out {
+		sort.Slice(marks, func(i, j int) bool { return marks[i].State < marks[j].State })
 	}
 	return out
 }

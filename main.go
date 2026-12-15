@@ -40,8 +40,10 @@ const (
 	version = "1.14.48"
 
 	// 状态快照文件名：serve 后台周期写入，monitor 前台命令实时读取展示
-	statusSnapshotFile = "workbuddy-status.json"
-	logDir             = "logs"
+	statusSnapshotFile  = "workbuddy-status.json"
+	logDir              = "logs"
+	statusCheckInterval = 3 * time.Second
+	statusWriteInterval = time.Minute
 
 	// defaultSystemPrompt 是当客户端首条消息不是 system 时注入的保底系统提示，
 	// 用于满足腾讯上游「首条消息必须是 system prompt」的硬性要求 (code 11128)。
@@ -2464,8 +2466,8 @@ func refreshAllAccountQuotas(ctx context.Context, done chan<- struct{}, schedule
 			accountMu.Unlock()
 		}
 	}
-	snapshotErr := writeStatusSnapshot()
-	log.Printf("[Quota] 本轮额度更新完成，状态快照已写入")
+	wroteSnapshot, snapshotErr := refreshStatusSnapshot(trace)
+	log.Printf("[Quota] traceId=%s 本轮额度更新完成 快照已写入=%t 快照错误=%s", trace, wroteSnapshot, safeDebugError(snapshotErr))
 	status := "success"
 	if ctx.Err() != nil {
 		status = "cancelled"
@@ -2716,16 +2718,25 @@ type statusSnapshot struct {
 	Accounts     []accountSnapshot   `json:"accounts"`
 	Models       []modelStatSnapshot `json:"models,omitempty"`
 	ModelCatalog []modelStatSnapshot `json:"modelCatalog,omitempty"` // 管理页完整模型目录，含停用项。
+	checkedAt    int64               // 最近一次成功检查，仅用于进程内新鲜度，不写入 JSON。
 }
 
-// writeStatusSnapshot 将账号池实时状态（含冷却/失效）原子写入状态快照文件。
-// serve 后台周期调用；monitor 命令前台读取展示。
+// writeStatusSnapshot 立即检查状态；变更时原子更新 monitor 读取的文件。
 func writeStatusSnapshot() error {
+	_, err := refreshStatusSnapshot(newTraceID())
+	return err
+}
+
+func refreshStatusSnapshot(trace string) (bool, error) {
 	statusSnapshotWriteMu.Lock()
 	defer statusSnapshotWriteMu.Unlock()
-	accountMu.Lock()
-	snap := statusSnapshot{UpdatedAt: time.Now().Unix()}
 	now := time.Now()
+	return persistStatusSnapshot(buildStatusSnapshot(now, trace))
+}
+
+func buildStatusSnapshot(now time.Time, trace string) statusSnapshot {
+	accountMu.Lock()
+	snap := statusSnapshot{UpdatedAt: now.Unix()}
 	for _, acc := range accounts {
 		as := accountSnapshot{Path: acc.Path, Edition: acc.Profile().Key}
 		as.Checkin = dailyCheckins.view(checkinTargetLocked(acc), now)
@@ -2828,31 +2839,18 @@ func writeStatusSnapshot() error {
 		lastFreeModelDisplay.initialized = true
 		lastFreeModelDisplay.cn, lastFreeModelDisplay.intl = cnFree, intlFree
 		log.Printf("[兼容统计] traceId=%s 来源=模型统计站点倍率 国内=%d 国际=%d 模型行数=%d 规则=只计0.00x 业务影响=仅保留旧快照兼容字段，账号表不展示，不改实测账本、调度或计费判断",
-			newTraceID(), cnFree, intlFree, len(snap.Models))
+			trace, cnFree, intlFree, len(snap.Models))
 	}
 	accountMu.Unlock()
 
 	// 告警标记与快照同一次写入，避免出现「快照已异常、日志还没扫到」的时间差。
-	marks := recordAccountAlertMarks(snap.Accounts, snap.UpdatedAt)
+	marks := recordAccountAlertMarks(snap.Accounts, snap.UpdatedAt, trace)
 	for i := range snap.Accounts {
 		snap.Accounts[i].Alerts = marks[snap.Accounts[i].Path]
 	}
 	snap.AlertSource = alertSourceSnapshot
 
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return err
-	}
-	// 原子写：先写临时文件再改名，避免 monitor 读到半截内容
-	tmp := statusSnapshotFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, statusSnapshotFile); err != nil {
-		return err
-	}
-	cacheStatusSnapshotFromDisk(statusSnapshotFile, snap)
-	return nil
+	return snap
 }
 
 func displayWidth(s string) int {
@@ -2993,24 +2991,30 @@ func renderAccountTable(accs []accountSnapshot) string {
 	return b.String()
 }
 
-// statusSnapshotLoop serve 后台每 3 秒刷新一次状态快照。
+// statusSnapshotLoop 每 3 秒检查状态，内容不变时不必重写文件。
 func statusSnapshotLoop() {
 	var lastLogged time.Time
 	var previousStatus string
 	write := func(next time.Time) {
 		started := time.Now()
-		err := writeStatusSnapshot()
-		status, detail := "success", "账号与模型快照已写入"
-		if err != nil {
-			status, detail = "failed", safeDebugError(err)
+		trace := newTraceID()
+		wrote, err := refreshStatusSnapshot(trace)
+		status, detail := "success", "检查完成，状态未变化，沿用上次磁盘快照"
+		switch {
+		case err != nil:
+			status, detail = "failed", "快照写入失败，保留上次结果，下轮重试："+safeDebugError(err)
+		case wrote:
+			detail = "检查完成，因状态变化或到达定期落盘间隔，已写入快照"
 		}
-		logFrequentTask("status_snapshot", status, detail, started, next, &lastLogged, &previousStatus, err != nil)
+		if shouldLogFrequentTask(status, &lastLogged, &previousStatus, false) {
+			logScheduledTask("status_snapshot", "completed", status, trace, started, next, detail)
+		}
 	}
-	write(time.Now().Add(3 * time.Second))
-	ticker := time.NewTicker(3 * time.Second)
+	write(time.Now().Add(statusCheckInterval))
+	ticker := time.NewTicker(statusCheckInterval)
 	defer ticker.Stop()
 	for tick := range ticker.C {
-		write(tick.Add(3 * time.Second))
+		write(tick.Add(statusCheckInterval))
 	}
 }
 

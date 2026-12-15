@@ -318,7 +318,7 @@ func handleWebUIAccountAlerts(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[账号告警] traceId=%s 结果=成功 条目=%d 缺少日志=%d 扫描字节=%d 扫描截断=%t 排序=最新日志优先 说明=先剔除已恢复项，再按时间倒序取前100条；等级只用于颜色和标签，不含令牌或上游错误正文", debugTraceID(r), len(alerts), missing, scan.Scanned, scan.Truncated)
 	writeAdminData(w, r, map[string]any{
-		"alerts": alerts, "updatedAt": snap.UpdatedAt, "stale": time.Now().Unix()-snap.UpdatedAt > 15,
+		"alerts": alerts, "updatedAt": snap.UpdatedAt, "stale": snap.isStale(time.Now()),
 		"source": "gateway 普通日志", "missingLogCount": missing,
 		"scanTruncated": scan.Truncated, "listTruncated": limited,
 	})

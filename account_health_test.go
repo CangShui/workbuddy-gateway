@@ -91,8 +91,8 @@ func TestAccountAlertMarksTrackTransitionsWithoutFlooding(t *testing.T) {
 	off := false
 	now := time.Now().Unix()
 	rows := []accountSnapshot{{Path: "a.json", State: "expired", SchedulingEnabled: &off, DisabledReason: "Bearer never-emit-raw"}}
-	marks := recordAccountAlertMarks(rows, now)
-	recordAccountAlertMarks(rows, now+1)
+	marks := recordAccountAlertMarks(rows, now, "alert-test")
+	recordAccountAlertMarks(rows, now+1, "alert-test")
 	if got := strings.Count(audit.String(), "[账号状态]"); got != 2 {
 		t.Fatalf("状态没变化时不应重复写日志，实际写了 %d 条", got)
 	}
@@ -107,7 +107,7 @@ func TestAccountAlertMarksTrackTransitionsWithoutFlooding(t *testing.T) {
 		}
 	}
 	// 重复快照必须沿用同一份标记：时间不刷新，定位符也不能丢。
-	if again := recordAccountAlertMarks(rows, now+9); len(again["a.json"]) == 0 {
+	if again := recordAccountAlertMarks(rows, now+9, "alert-test"); len(again["a.json"]) == 0 {
 		t.Fatal("重复快照不应丢掉告警标记")
 	} else {
 		for _, mark := range again["a.json"] {
@@ -120,7 +120,7 @@ func TestAccountAlertMarksTrackTransitionsWithoutFlooding(t *testing.T) {
 		t.Fatalf("快照标记应包含当前全部异常类别: %+v", marks)
 	}
 	rows[0].State, rows[0].SchedulingEnabled = "active", nil
-	if after := recordAccountAlertMarks(rows, now+2); len(after["a.json"]) != 0 {
+	if after := recordAccountAlertMarks(rows, now+2, "alert-test"); len(after["a.json"]) != 0 {
 		t.Fatalf("恢复后不应再保留告警标记: %+v", after)
 	}
 	if !strings.Contains(audit.String(), `"state":"active"`) {

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -445,14 +446,17 @@ func buildAllModelStatSnapshots(now time.Time, accs []*Account) []modelStatSnaps
 func buildModelRows(now time.Time, accs []*Account, includeDisabled bool) []modelStatSnapshot {
 	ids, source := collectModelIDs(includeDisabled)
 	if includeDisabled {
+		var configured []string
 		modelFilterMu.RLock()
 		for id := range currentFilter.blocklist {
-			ids = append(ids, id)
+			configured = append(configured, id)
 		}
 		for id := range currentFilter.allowlist {
-			ids = append(ids, id)
+			configured = append(configured, id)
 		}
 		modelFilterMu.RUnlock()
+		sort.Strings(configured)
+		ids = append(ids, configured...)
 	}
 	seen := make(map[string]bool, len(ids))
 	rows := make([]modelStatSnapshot, 0, len(ids))
@@ -539,7 +543,12 @@ func buildModelRows(now time.Time, accs []*Account, includeDisabled bool) []mode
 	for _, id := range modelAccountRuleIDs() {
 		appendRow(id)
 	}
+	history := make([]string, 0, len(modelStats))
 	for id := range modelStats {
+		history = append(history, id)
+	}
+	sort.Strings(history)
+	for _, id := range history {
 		appendRow(id)
 	}
 	return rows
