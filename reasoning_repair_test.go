@@ -1,7 +1,10 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -86,6 +89,98 @@ func TestRepairReasoningHistoryThinkingGate(t *testing.T) {
 				if reasoning, ok := msg["reasoning"].(string); !ok || reasoning == "" {
 					t.Fatalf("assistant missing nonempty reasoning marker: %#v", msg)
 				}
+			}
+		})
+	}
+}
+
+func TestRepairReasoningHistoryMinimaxM4(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fields   map[string]any
+		want     map[string]any
+		mirrored int
+		removed  int
+	}{
+		{"迁移历史", map[string]any{"reasoning_content": "  history  "}, map[string]any{"reasoning": "  history  "}, 1, 1},
+		{"填补空字段", map[string]any{"reasoning_content": "history", "reasoning": ""}, map[string]any{"reasoning": "history"}, 1, 1},
+		{"去除完全相同的副本", map[string]any{"reasoning": "history", "reasoning_content": "history"}, map[string]any{"reasoning": "history"}, 0, 1},
+		{"保留两个不同的值", map[string]any{"reasoning": "full", "reasoning_content": "partial"}, map[string]any{"reasoning": "full", "reasoning_content": "partial"}, 0, 0},
+		{"已有上游字段", map[string]any{"reasoning": "history"}, map[string]any{"reasoning": "history"}, 0, 0},
+		{"没有历史不加占位", map[string]any{}, map[string]any{}, 0, 0},
+		{"空历史不加占位", map[string]any{"reasoning_content": ""}, map[string]any{"reasoning_content": ""}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.fields["role"], tc.want["role"] = "assistant", "assistant"
+			tool := map[string]any{"role": "tool", "reasoning_content": "not assistant reasoning"}
+			obj := map[string]any{"model": " MiniMax-M4 ", "reasoning_effort": "max",
+				"thinking": map[string]any{"type": "disabled"}, "messages": []any{tc.fields, tool}}
+			got := repairReasoningHistory(obj)
+			if got.ReasoningMirrored != tc.mirrored || got.RedundantContentRemoved != tc.removed ||
+				got.Applied != (tc.removed > 0) || got.ThinkingEnabled {
+				t.Fatalf("report=%+v", got)
+			}
+			if !reflect.DeepEqual(tc.fields, tc.want) || obj["reasoning_effort"] != "max" ||
+				tool["reasoning_content"] != "not assistant reasoning" || tool["reasoning"] != nil {
+				t.Fatalf("unexpected request after repair: %#v", obj)
+			}
+			if repairReasoningHistory(obj).Applied || !reflect.DeepEqual(tc.fields, tc.want) {
+				t.Fatalf("replaying the repair altered already normalized history: %#v", obj)
+			}
+		})
+	}
+	for _, model := range []string{"minimax-m2", "minimax-m4-preview", "hy4-preview"} {
+		msg := map[string]any{"role": "assistant", "reasoning_content": "history for another model"}
+		obj := map[string]any{"model": model, "messages": []any{msg}}
+		if repairReasoningHistory(obj).Applied || msg["reasoning"] != nil || msg["reasoning_content"] != "history for another model" {
+			t.Fatalf("model %s should not use M4 rules: %#v", model, msg)
+		}
+	}
+}
+
+func TestEndpointsForwardMinimaxM4ToolReasoning(t *testing.T) {
+	for _, tc := range []struct{ route, body string }{
+		{"/v1/chat/completions", `{"model":"minimax-m4","stream":true,"messages":[
+			{"role":"system","content":"s"},
+			{"role":"user","content":"run"},
+			{"role":"assistant","content":"","reasoning_content":"m4-synthetic-private-trace","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"call_a","content":"ok"}
+		]}`},
+		{"/v1/responses", `{"model":"minimax-m4","stream":true,"instructions":"s","input":[
+			{"role":"user","content":"run"},
+			{"type":"reasoning","summary":[{"type":"summary_text","text":"m4-synthetic-private-trace"}]},
+			{"type":"function_call","call_id":"call_a","name":"read","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_a","output":"ok"}
+		]}`},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			isolatedGatewayConfig(t)
+			messages := captureUpstreamMessages(t, tc.route, tc.body)
+			if got := rolesOf(map[string]any{"messages": messages}); !reflect.DeepEqual(got, []string{"system", "user", "assistant", "tool"}) {
+				t.Fatalf("upstream roles = %v", got)
+			}
+			first := messages[2].(map[string]any)
+			_, duplicate := first["reasoning_content"]
+			if first["reasoning"] != "m4-synthetic-private-trace" || duplicate ||
+				!reflect.DeepEqual(callIDs(first), []string{"call_a"}) ||
+				!reflect.DeepEqual(outputIDs(messages), []string{"call_a"}) {
+				t.Fatalf("upstream tool history = %#v", messages)
+			}
+			files, err := filepath.Glob(filepath.Join(logDir, "gateway-*.log"))
+			if err != nil || len(files) != 1 {
+				t.Fatalf("expected persisted gateway audit, files=%v err=%v", files, err)
+			}
+			raw, err := os.ReadFile(files[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			audit := string(raw)
+			if !strings.Contains(audit, "[推理历史回填] traceId=") ||
+				!strings.Contains(audit, "规则=minimax-m4") ||
+				!strings.Contains(audit, "写入reasoning=1") ||
+				!strings.Contains(audit, "移除重复reasoning_content=1") ||
+				strings.Contains(audit, "m4-synthetic-private-trace") {
+				t.Fatal("M4 审计应记录 TraceID 与迁移计数，不应记录推理原文")
 			}
 		})
 	}

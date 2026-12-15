@@ -197,7 +197,8 @@ Grok Build 和其他模型标签按 `identity.replacements` 配置处理，保�
 
 - Chat 的 `delta.tool_calls` 省略值为 `""` 的 `id`、`type`、`function.name`；保留 `index`、`function.arguments` 与扩展字段。客户端按 `index` 累计参数。处理逐片完成，适用于全部模型与客户端。字段定义见 [OpenAI 流式工具调用说明](https://developers.openai.com/api/docs/guides/function-calling#streaming)。
 - Messages 的 thinking 开始事件包含 `thinking:""` 和 `signature:""`，随后发送 `thinking_delta`、`signature_delta` 和 `content_block_stop`，遵循 [Anthropic 流式事件示例](https://platform.claude.com/docs/en/build-with-claude/streaming#streaming-request-with-thinking)。当前结束签名由网关生成，仅用于本项目的兼容输出，不具备 Anthropic 服务端签名验证能力。
-- Chat 的非空 `reasoning_content` 原样传递；客户端在下一轮请求中完整回传推理历史。DeepSeek 带工具请求的要求见 [Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/)。已经丢失的工具名称或推理文本无法由输出清理恢复，更新后使用新会话验证。
+- 客户端应在下一轮请求中完整回传推理历史。DeepSeek 保留 `assistant.reasoning_content` 并补齐上游所需字段，带工具请求的要求见 [Thinking Mode](https://api-docs.deepseek.com/guides/thinking_mode/)。
+- `minimax-m4` 发往 WorkBuddy 时会把已有的 `assistant.reasoning_content` 映射为 `assistant.reasoning`；两字段文本相同时只发送一份，不添加空白占位，也不改变思考档位。客户端仍按原协议收发。已丢失的推理无法回填，更新后可用新会话验证。
 
 本地回归覆盖交错工具分片、参数拼接、推理文本与工具结果回传。2026-11-01 使用 `deepseek-v4.1-flash` 完成合成 `echo` 请求验证：现有网关的响应经过修复后的转发函数，保留工具名称及推理内容，回传工具结果后得到正确回答。该验证在隔离进程中进行，未替换正在运行的网关，也未运行 Grok CLI 的完整会话。
 
