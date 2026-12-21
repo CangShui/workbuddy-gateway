@@ -2,9 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -249,5 +252,86 @@ func TestAccountAddEndpointReturnsExpiredStatus(t *testing.T) {
 	}
 	if !strings.Contains(got.Body.String(), `"remainingSeconds":0`) {
 		t.Fatalf("已结束会话不应返回剩余时间: %s", got.Body.String())
+	}
+}
+
+func TestBeginAccountLoginCNUsesCLI21913Headers(t *testing.T) {
+	chdirTemp(t)
+	var mu sync.Mutex
+	var stateQuery string
+	var stateHeaders, pollHeaders, acctHeaders http.Header
+	done := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/v2/plugin/auth/state":
+			stateQuery = r.URL.RawQuery
+			stateHeaders = r.Header.Clone()
+			_, _ = w.Write([]byte(`{"code":0,"data":{"state":"st-1","authUrl":"https://www.codebuddy.cn/login?state=st-1"}}`))
+		case "/v2/plugin/auth/token":
+			pollHeaders = r.Header.Clone()
+			_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"tok-new","refreshToken":"ref-new","expiresIn":3600,"domain":"www.codebuddy.cn"}}`))
+		case "/v2/plugin/login/account":
+			acctHeaders = r.Header.Clone()
+			_, _ = w.Write([]byte(`{"code":0,"data":{"uid":"u-1","nickname":"nick"}}`))
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		default:
+			t.Errorf("unexpected login path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldBase, oldClient := profileCN.Base, cfg.HttpClient
+	profileCN.Base, cfg.HttpClient = srv.URL, srv.Client()
+	t.Cleanup(func() { profileCN.Base, cfg.HttpClient = oldBase, oldClient })
+
+	target := filepath.Join(t.TempDir(), "workbuddy-login-test.json")
+	sess, err := beginAccountLogin("cn", target)
+	if err != nil {
+		t.Fatalf("beginAccountLogin failed: %v", err)
+	}
+	defer sess.cancel()
+
+	if stateQuery != "platform=CLI" {
+		t.Fatalf("state query=%q want platform=CLI", stateQuery)
+	}
+	if !strings.Contains(sess.AuthURL, "version=2.191.3") {
+		t.Fatalf("AuthURL missing version=2.191.3: %s", sess.AuthURL)
+	}
+	if stateHeaders.Get("User-Agent") != "CLI/2.191.3 CodeBuddy/2.191.3" ||
+		stateHeaders.Get("X-Client-Platform") != "linux" ||
+		stateHeaders.Get("X-Client-Product") != "CodeBuddy" ||
+		stateHeaders.Get("X-Device-Id") == "" ||
+		stateHeaders.Get("X-Channel-Device-Id") == "" ||
+		stateHeaders.Get("X-Device-Name") == "" ||
+		stateHeaders.Get("Origin") != "" {
+		t.Fatalf("unexpected state headers: %+v", stateHeaders)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("login polling did not finish in time")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pollHeaders.Get("User-Agent") != "CLI/2.191.3 CodeBuddy/2.191.3" ||
+		pollHeaders.Get("X-Client-Platform") != "linux" ||
+		pollHeaders.Get("X-Device-Id") != "" ||
+		pollHeaders.Get("X-Channel-Device-Id") != "" ||
+		pollHeaders.Get("X-Device-Name") != "" {
+		t.Fatalf("unexpected poll headers: %+v", pollHeaders)
+	}
+	if acctHeaders.Get("Authorization") != "Bearer tok-new" ||
+		acctHeaders.Get("X-Client-Platform") != "linux" ||
+		acctHeaders.Get("X-Domain") != "www.codebuddy.cn" ||
+		acctHeaders.Get("Origin") != "" {
+		t.Fatalf("unexpected acct headers: %+v", acctHeaders)
 	}
 }

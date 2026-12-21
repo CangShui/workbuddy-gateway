@@ -25,6 +25,7 @@ type conversationHeaders struct {
 	RequestID string
 	MessageID string
 	Source    string
+	TraceID   string
 }
 
 // 非 UUID 的客户端会话键规范化为 UUIDv5，不直接发送或记录任意客户端文本。
@@ -71,8 +72,11 @@ func prepareConversationContext(r *http.Request, body map[string]any) *conversat
 		return existing
 	}
 	h := &conversationHeaders{
-		ID: uuid.NewString(), RequestID: uuid.NewString(),
-		MessageID: strings.ReplaceAll(uuid.NewString(), "-", ""), Source: "独立生成",
+		ID:        uuid.NewString(),
+		RequestID: uuid.NewString(),
+		TraceID:   strings.ReplaceAll(uuid.NewString(), "-", ""),
+		MessageID: strings.ReplaceAll(uuid.NewString(), "-", ""),
+		Source:    "独立生成",
 	}
 	if r == nil {
 		return h

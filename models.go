@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // -----------------------------------------------------------------------------
@@ -43,7 +45,7 @@ const (
 	modelsPath        = "/v2/enterprises/personal/models"
 	catalogV3Path     = "/v3/config"
 
-	catalogCNUserAgent   = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"
+	catalogCNUserAgent   = "CLI/2.191.3 CodeBuddy/2.191.3"
 	catalogINTLUserAgent = "WorkBuddy/5.8.3 WorkBuddy AI/5.8.3 CLI/2.63.2"
 
 	npmCatalogMaxBytes = 4 << 20
@@ -316,15 +318,32 @@ func fetchLiveCatalogByAuth(auth *StoredAuth) ([]catalogModel, int, error) {
 // 仍沿用原 CLI 头，避免改变既有兼容性。
 func fetchCatalogJSON(auth *StoredAuth, prof *upstreamProfile, path string) (json.RawMessage, int, error) {
 	headers := func(r *http.Request) {
+		if path == catalogV3Path && prof.Key == "cn" {
+			r.Header.Set("Accept", "application/json, text/plain, */*")
+			r.Header.Set("X-Requested-With", "XMLHttpRequest")
+			r.Header.Set("User-Agent", catalogCNUserAgent)
+			r.Header.Set("X-Client-Version", prof.ClientVer)
+			r.Header.Set("X-Client-Platform", "linux")
+			r.Header.Set("X-Client-Product", "CodeBuddy")
+			r.Header.Set("X-Product", prof.Product)
+			r.Header.Set("X-Request-ID", strings.ReplaceAll(uuid.NewString(), "-", ""))
+			r.Header.Set("Authorization", "Bearer "+auth.Auth.AccessToken)
+			if auth.Account.UID != "" {
+				r.Header.Set("X-User-Id", auth.Account.UID)
+			}
+			if auth.Account.EnterpriseID != "" {
+				r.Header.Set("X-Enterprise-Id", auth.Account.EnterpriseID)
+			}
+			if auth.Auth.Domain != "" {
+				r.Header.Set("X-Domain", auth.Auth.Domain)
+			}
+			return
+		}
 		commonHeaders(r, prof)
 		r.Header.Set("Authorization", "Bearer "+auth.Auth.AccessToken)
 		if path == catalogV3Path {
 			r.Header.Set("Accept", "application/json")
-			if prof.Key == "intl" {
-				r.Header.Set("User-Agent", catalogINTLUserAgent)
-			} else {
-				r.Header.Set("User-Agent", catalogCNUserAgent)
-			}
+			r.Header.Set("User-Agent", catalogINTLUserAgent)
 			for name, value := range map[string]string{
 				"X-IDE-Type":          "WorkBuddy",
 				"X-IDE-Name":          "WorkBuddy",

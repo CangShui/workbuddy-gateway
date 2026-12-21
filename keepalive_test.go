@@ -132,8 +132,20 @@ func refreshTestServer(t *testing.T, handler func(call int) (int, string)) *http
 		if r.Header.Get("X-Refresh-Token") == "" {
 			t.Error("缺少 X-Refresh-Token")
 		}
-		if got := r.Header.Get("X-Auth-Refresh-Source"); got != "workbuddy" {
+		if got := r.Header.Get("X-Auth-Refresh-Source"); got != "plugin" {
 			t.Errorf("X-Auth-Refresh-Source=%q", got)
+		}
+		if got := r.Header.Get("X-Client-Platform"); got != "linux" {
+			t.Errorf("X-Client-Platform=%q", got)
+		}
+		if got := r.Header.Get("X-Client-Product"); got != "CodeBuddy" {
+			t.Errorf("X-Client-Product=%q", got)
+		}
+		if got := r.Header.Get("User-Agent"); got != "CLI/2.191.3 CodeBuddy/2.191.3" {
+			t.Errorf("User-Agent=%q", got)
+		}
+		if got := r.Header.Get("Origin"); got != "" {
+			t.Errorf("CN refresh must not send Origin, got=%q", got)
 		}
 		status, body := handler(calls)
 		w.WriteHeader(status)

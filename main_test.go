@@ -126,18 +126,18 @@ func TestProfileForEdition(t *testing.T) {
 	if p := profileForEdition("intl"); p.Base != "https://www.workbuddy.ai" || p.Origin != "https://www.workbuddy.ai" {
 		t.Errorf("intl profile base/origin unexpected: %+v", p)
 	}
-	if p := profileForEdition("cn"); p.Base != "https://copilot.tencent.com" || p.Platform != "VSCode" {
+	if p := profileForEdition("cn"); p.Base != "https://copilot.tencent.com" || p.Platform != "CLI" {
 		t.Errorf("cn profile base/platform unexpected: %+v", p)
 	}
 }
 
-// 验证各站点上游 URL 构建与旧版常量完全一致（国内站回归）+ 国际站正确
+// 验证各站点上游 URL 构建与预期契约一致（国内站 CLI 2.191.3 / 国际站不变）
 func TestUpstreamProfileURLs(t *testing.T) {
 	cn := profileForEdition("cn")
-	if got := cn.authStateURL(); got != "https://copilot.tencent.com/v2/plugin/auth/state?platform=VSCode" {
+	if got := cn.authStateURL(); got != "https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI" {
 		t.Errorf("cn authStateURL = %s", got)
 	}
-	if got := cn.chatURL(); got != "https://www.workbuddy.cn/v2/chat/completions" {
+	if got := cn.chatURL(); got != "https://copilot.tencent.com/v2/chat/completions" {
 		t.Errorf("cn chatURL = %s", got)
 	}
 	if got := cn.tokenRefreshURL(); got != "https://copilot.tencent.com/v2/plugin/auth/token/refresh" {

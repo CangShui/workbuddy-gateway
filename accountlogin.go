@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	qrcode "github.com/skip2/go-qrcode"
 )
 
@@ -189,15 +191,94 @@ func scheduleForgetLoginSession(id string) {
 	})
 }
 
+func stableGatewayDeviceID() string {
+	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if raw, err := os.ReadFile(path); err == nil {
+			id := strings.ToLower(strings.TrimSpace(string(raw)))
+			if len(id) == 32 {
+				valid := true
+				for _, c := range id {
+					if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					return id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:]
+				}
+			}
+		}
+	}
+	return uuid.NewSHA1(conversationNamespace, []byte("device\x00"+hostInstanceID())).String()
+}
+
+func encodedGatewayDeviceName() string {
+	return url.PathEscape(hostInstanceID())
+}
+
+func applyCNCLIBaseHeaders(r *http.Request, prof *upstreamProfile) {
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Accept", "application/json, text/plain, */*")
+	r.Header.Set("X-Requested-With", "XMLHttpRequest")
+	r.Header.Set("User-Agent", prof.ClientUA)
+	r.Header.Set("X-Product", prof.Product)
+	r.Header.Set("X-Client-Version", prof.ClientVer)
+	r.Header.Set("X-Client-Platform", "linux")
+	r.Header.Set("X-Client-Product", "CodeBuddy")
+	r.Header.Set("X-Domain", "copilot.tencent.com")
+	r.Header.Set("X-Request-ID", strings.ReplaceAll(uuid.NewString(), "-", ""))
+}
+
+func ensureCLIAuthURLVersion(rawURL, ver string) string {
+	if ver == "" {
+		return rawURL
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := parsed.Query()
+	if q.Get("version") != "" {
+		return rawURL
+	}
+	q.Set("version", ver)
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
+}
+
 // beginAccountLogin 复用 CLI login 的同一条流程：先取 state 与二维码，再轮询换取 token 并落地凭据。
 func beginAccountLogin(site, targetPath string) (*loginSession, error) {
 	prof := profileForEdition(site)
 	client := &http.Client{Timeout: 30 * time.Second, Jar: cfg.HttpClient.Jar}
-	pollHeaders := func(r *http.Request) {
-		commonHeaders(r, prof)
-		r.Header.Set("X-No-Authorization", "1")
+	var stateHeaders func(*http.Request)
+	var pollHeaders func(*http.Request)
+	if prof.Key == "cn" {
+		devID := stableGatewayDeviceID()
+		devName := encodedGatewayDeviceName()
+		stateHeaders = func(r *http.Request) {
+			applyCNCLIBaseHeaders(r, prof)
+			r.Header.Set("X-Device-Id", devID)
+			r.Header.Set("X-Channel-Device-Id", devID)
+			r.Header.Set("X-Device-Name", devName)
+			r.Header.Set("X-No-Authorization", "true")
+			r.Header.Set("X-No-User-Id", "true")
+			r.Header.Set("X-No-Enterprise-Id", "true")
+			r.Header.Set("X-No-Department-Info", "true")
+		}
+		pollHeaders = func(r *http.Request) {
+			applyCNCLIBaseHeaders(r, prof)
+			r.Header.Set("X-No-Authorization", "true")
+			r.Header.Set("X-No-User-Id", "true")
+			r.Header.Set("X-No-Enterprise-Id", "true")
+			r.Header.Set("X-No-Department-Info", "true")
+		}
+	} else {
+		pollHeaders = func(r *http.Request) {
+			commonHeaders(r, prof)
+			r.Header.Set("X-No-Authorization", "1")
+		}
 	}
-	data, _, err := doJSON(client, http.MethodPost, prof.authStateURL(), nil, bytes.NewReader([]byte("{}")))
+	data, _, err := doJSON(client, http.MethodPost, prof.authStateURL(), stateHeaders, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return nil, fmt.Errorf("获取登录状态失败: %w", err)
 	}
@@ -205,6 +286,9 @@ func beginAccountLogin(site, targetPath string) (*loginSession, error) {
 	_ = json.Unmarshal(data, &st)
 	if st.State == "" || st.AuthURL == "" {
 		return nil, errors.New("上游返回的登录状态信息异常，请重试")
+	}
+	if prof.Key == "cn" {
+		st.AuthURL = ensureCLIAuthURLVersion(st.AuthURL, prof.ClientVer)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &loginSession{
@@ -245,6 +329,14 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 			}
 			var acct accountData
 			acctHeaders := func(r *http.Request) {
+				if s.prof.Key == "cn" {
+					applyCNCLIBaseHeaders(r, s.prof)
+					if domain := strings.TrimSpace(tok.Domain); domain != "" {
+						r.Header.Set("X-Domain", domain)
+					}
+					r.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+					return
+				}
 				commonHeaders(r, s.prof)
 				r.Header.Set("Authorization", "Bearer "+tok.AccessToken)
 			}

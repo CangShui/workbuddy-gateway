@@ -273,25 +273,38 @@ func requestWebFetch(r *http.Request, payload []byte, auth *StoredAuth, prof *up
 	return obj, nil
 }
 
-// applyAgentToolHeaders 为国内站 /agenttool/* 补齐官方桌面身份头。
+// applyAgentToolHeaders 为国内站 /agenttool/* 补齐官方 CodeBuddy CLI 2.191.3 Linux 身份头。
 //
 // 模型请求的同类头由 applyObservedDesktopHeaders 统一处理；搜索/抓取不经过
-// 模型路由，因此在端点侧独立补齐。保留 backendHeaders 设置的 Origin/Referer
-// 与 X-Client-ID，不套用模型请求的整套替换。
+// 模型路由，因此在端点侧独立补齐，避免向国内站发送无 X-Device-Token 的 WorkBuddy 桌面头。
 func applyAgentToolHeaders(req *http.Request, auth *StoredAuth, prof *upstreamProfile) {
 	if prof == nil || prof.Key != "cn" {
 		return
 	}
+	for _, name := range []string{
+		"Origin", "Referer", "X-Client-ID", "X-Refresh-Token",
+		"X-No-Authorization", "X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info",
+	} {
+		req.Header.Del(name)
+	}
 	for name, value := range map[string]string{
+		"User-Agent":          prof.ClientUA,
 		"X-Requested-With":    "XMLHttpRequest",
-		"X-IDE-Type":          "WorkBuddy",
-		"X-IDE-Name":          "WorkBuddy",
-		"X-IDE-Version":       "5.8.3",
-		"X-Private-Data":      "true",
+		"X-Client-Version":    prof.ClientVer,
+		"X-Client-Platform":   "linux",
+		"X-Client-Product":    "CodeBuddy",
+		"X-Product":           prof.Product,
+		"X-IDE-Type":          "CLI",
+		"X-IDE-Name":          "CLI",
+		"X-IDE-Version":       prof.ClientVer,
+		"X-Private-Data":      "false",
 		"X-Codebuddy-Request": "1",
 		"X-Agent-Intent":      "craft",
-		"X-Agent-Purpose":     "conversation",
+		"X-Agent-Runtime":     "other",
 		"X-Agent-Type":        "main",
+		"X-Agent-Core":        "agent-cli",
+		"X-Feature-Module":    "cli_local",
+		"X-Agent-Purpose":     "conversation",
 	} {
 		req.Header.Set(name, value)
 	}
