@@ -4236,7 +4236,7 @@ func writeChatAggregate(w http.ResponseWriter, r *http.Request, resp *http.Respo
 }
 
 // -----------------------------------------------------------------------------
-// 路由处理: /v1/models (列出常见模型供客户端自动补全)
+// 路由处理: /v1/models (OpenAI 兼容模型目录)
 // -----------------------------------------------------------------------------
 
 func handleModels(w http.ResponseWriter, r *http.Request) {
@@ -4250,7 +4250,8 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 		// context_length 是模型能力上限，default_context_length 是客户端默认预算，
 		// 两者语义不同，必须分开给，不能合并成一个值。
 		// 这里只补充描述信息，不注入上游请求参数、不截断消息，也不改变输出预算逻辑。
-		if mc, ok := modelCapabilityFor(id); ok {
+		mc, ok := modelCapabilityFor(id)
+		if ok {
 			if mc.Ceiling > 0 {
 				entry["context_length"] = mc.Ceiling
 			}
@@ -4270,13 +4271,55 @@ func handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 		modelsList = append(modelsList, entry)
 	}
-	resp := map[string]any{
-		"object": "list",
-		"data":   modelsList,
+	writeModelCatalogResponse(w, source, map[string]any{"object": "list", "data": modelsList})
+}
+
+func handleCodexModels(w http.ResponseWriter, r *http.Request) {
+	modelIDs, source := mergedModelIDs()
+	models := make([]map[string]any, 0, len(modelIDs))
+	for i, id := range modelIDs {
+		capability, _ := modelCapabilityFor(id)
+		models = append(models, codexModelEntry(id, i+1, capability))
 	}
+	writeModelCatalogResponse(w, source, map[string]any{"models": models})
+}
+
+func writeModelCatalogResponse(w http.ResponseWriter, source string, resp map[string]any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Model-Source", modelSourceLabel(source))
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// codexModelEntry 生成 Codex 原生目录条目，并沿用网关汇总的上下文数据。
+func codexModelEntry(id string, priority int, mc modelCapability) map[string]any {
+	entry := map[string]any{
+		"slug":                                 id,
+		"display_name":                         id,
+		"description":                          "",
+		"base_instructions":                    "You are Codex, an AI coding agent running in the Codex CLI.",
+		"supported_reasoning_levels":           []any{},
+		"shell_type":                           "unified_exec",
+		"visibility":                           "list",
+		"supported_in_api":                     true,
+		"priority":                             priority,
+		"availability_nux":                     nil,
+		"upgrade":                              nil,
+		"support_verbosity":                    false,
+		"default_verbosity":                    nil,
+		"apply_patch_tool_type":                "freeform",
+		"truncation_policy":                    map[string]any{"mode": "tokens", "limit": 10000},
+		"experimental_supported_tools":         []string{},
+		"input_modalities":                     []string{"text"},
+		"supports_reasoning_summary_parameter": false,
+	}
+	if mc.Ceiling > 0 {
+		entry["max_context_window"] = mc.Ceiling
+		entry["context_window"] = mc.Ceiling
+		if mc.Default > 0 && mc.Default <= mc.Ceiling {
+			entry["context_window"] = mc.Default
+		}
+	}
+	return entry
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -4297,7 +4340,7 @@ func handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = fmt.Fprintf(w, "WorkBuddy Local Gateway v%s is running.\n\nEndpoints:\n- POST /v1/chat/completions\n- POST /v1/responses\n- POST /v1/messages (Anthropic)\n- POST /v1/messages/count_tokens\n- GET  /v1/models\n- GET  /health\n", version)
+	_, _ = fmt.Fprintf(w, "WorkBuddy Local Gateway v%s is running.\n\nEndpoints:\n- POST /v1/chat/completions\n- POST /v1/responses\n- POST /v1/messages (Anthropic)\n- POST /v1/messages/count_tokens\n- GET  /v1/models\n- GET  /v1/codex/models\n- GET  /health\n", version)
 }
 
 // -----------------------------------------------------------------------------

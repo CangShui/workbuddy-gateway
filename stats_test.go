@@ -23,6 +23,7 @@ func resetStatsState(t *testing.T) {
 	requestStats.Unlock()
 	statsQueryCache.Lock()
 	statsQueryCache.revision, statsQueryCache.queryKey, statsQueryCache.nowBucketMS = 0, "", 0
+	statsQueryCache.latestAt, statsQueryCache.nextAt = 0, 0
 	statsQueryCache.secretSeq, statsQueryCache.redactedBase = 0, nil
 	statsQueryCache.basePayload, statsQueryCache.bucketsStart = nil, nil
 	statsQueryCache.Unlock()
@@ -38,6 +39,7 @@ func resetStatsState(t *testing.T) {
 		requestStats.Unlock()
 		statsQueryCache.Lock()
 		statsQueryCache.revision, statsQueryCache.queryKey, statsQueryCache.nowBucketMS = 0, "", 0
+		statsQueryCache.latestAt, statsQueryCache.nextAt = 0, 0
 		statsQueryCache.secretSeq, statsQueryCache.redactedBase = 0, nil
 		statsQueryCache.basePayload, statsQueryCache.bucketsStart = nil, nil
 		statsQueryCache.Unlock()
@@ -57,8 +59,13 @@ func float64p(v float64) *float64 { return &v }
 
 func statsQuery(t *testing.T, query string) (int, map[string]any) {
 	t.Helper()
+	return statsQueryAt(t, query, time.Now())
+}
+
+func statsQueryAt(t *testing.T, query string, now time.Time) (int, map[string]any) {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	handleWebUIStats(rec, httptest.NewRequest(http.MethodGet, "/admin/api/stats?"+query, nil))
+	handleWebUIStatsAt(rec, httptest.NewRequest(http.MethodGet, "/admin/api/stats?"+query, nil), now)
 	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil && rec.Code == http.StatusOK {
 		t.Fatalf("stats response is not JSON: %v", err)
@@ -87,6 +94,49 @@ func TestStatsServerTimePreservesFutureBuckets(t *testing.T) {
 		bucket := item.(map[string]any)
 		if bucket["start"].(float64) <= serverTime || bucket["requests"].(float64) != 0 {
 			t.Fatalf("expected future empty bucket, got %v", bucket)
+		}
+	}
+}
+
+func TestStatsQueryIgnoresFutureDatedRequests(t *testing.T) {
+	resetStatsState(t)
+	now := time.Date(2026, 11, 24, 22, 30, 0, 0, statsZone)
+	later := now.Add(time.Minute)
+	nextHour := statsBucketStart(now, "hour").Add(time.Hour)
+	requestStats.Lock()
+	requestStats.document.Accounts["a"] = statsAccount{File: "a.json", Edition: "cn"}
+	requestStats.document.Requests = []statsRequest{
+		statsTestRequest("a", "before", now.Add(-time.Minute), int64p(11), float64p(1.25)),
+		statsTestRequest("a", "later", later, int64p(99), float64p(9.99)),
+		statsTestRequest("a", "next-hour", nextHour, int64p(500), float64p(20)),
+	}
+	requestStats.revision = 1
+	requestStats.Unlock()
+
+	for _, step := range []struct {
+		at       time.Time
+		requests float64
+		tokens   float64
+	}{
+		{now, 1, 11},
+		{later.Add(-time.Millisecond), 1, 11},
+		{later, 2, 110}, // 同小时跨过未来记录的时间，聚合缓存应失效。
+		{now, 1, 11},    // 时钟回拨，按回拨后的时间过滤。
+	} {
+		code, body := statsQueryAt(t, "period=hour&start=2026-11-24&end=2026-11-24", step.at)
+		if code != http.StatusOK || body["serverTime"] != float64(step.at.UnixMilli()) {
+			t.Fatalf("stats status=%d serverTime=%v", code, body["serverTime"])
+		}
+		summary := body["summary"].(map[string]any)
+		buckets := body["buckets"].([]any)
+		current := buckets[22].(map[string]any)
+		future := buckets[23].(map[string]any)
+		if summary["requests"] != step.requests || summary["tokens"] != step.tokens || current["tokens"] != step.tokens ||
+			len(body["models"].([]any)) != int(step.requests) || len(body["modelLatency"].([]any)) != int(step.requests) {
+			t.Fatalf("unexpected aggregation at %s: summary=%v current=%v", step.at, summary, current)
+		}
+		if future["label"] != "2026-11-24 23:00 UTC+8" || future["start"] != float64(nextHour.UnixMilli()) || future["requests"] != float64(0) {
+			t.Fatalf("expected empty 23:00 bucket, got %v", future)
 		}
 	}
 }
@@ -676,6 +726,33 @@ func TestStatsEndpointRejectsWrites(t *testing.T) {
 	for _, query := range []string{"period=year", "period=day&start=bad", "period=day&account=missing"} {
 		if code, _ := statsQuery(t, query); code != http.StatusBadRequest {
 			t.Fatalf("非法查询 %s 应返回 400，实际 %d", query, code)
+		}
+	}
+}
+
+func TestStatsDateRangeLimitIsOneYear(t *testing.T) {
+	resetStatsState(t)
+	now := time.Date(2026, 12, 24, 22, 0, 0, 0, statsZone)
+	for _, tc := range []struct {
+		period, start, end string
+		count              int
+	}{
+		{"hour", "2024-01-01", "2024-12-31", 8784},
+		{"hour", "2025-12-25", "2026-12-24", 8760},
+		{"day", "2024-02-29", "2025-02-28", 366},
+		{"week", "2025-01-01", "2025-12-31", 53},
+		{"month", "2025-01-01", "2025-12-31", 12},
+	} {
+		query := "period=" + tc.period + "&start=" + tc.start + "&end=" + tc.end
+		code, body := statsQueryAt(t, query, now)
+		if code != http.StatusOK || body["period"] != tc.period || len(body["buckets"].([]any)) != tc.count {
+			t.Fatalf("%s: status=%d error=%v expected %d buckets", query, code, body["error"], tc.count)
+		}
+		for _, dates := range []string{"start=2025-01-01&end=2026-01-01", "start=2024-01-01&end=2025-01-01"} {
+			code, body = statsQueryAt(t, "period="+tc.period+"&"+dates, now)
+			if code != http.StatusBadRequest || !strings.Contains(body["error"].(string), "最多 1 年") {
+				t.Fatalf("%s %s: expected 1-year limit, got %d %v", tc.period, dates, code, body["error"])
+			}
 		}
 	}
 }

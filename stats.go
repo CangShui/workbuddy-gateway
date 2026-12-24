@@ -77,12 +77,13 @@ var statsQueryCache struct {
 	revision     uint64
 	queryKey     string
 	nowBucketMS  int64
+	latestAt     int64 // 最晚纳入的请求时间，用于识别服务器时钟回拨
+	nextAt       int64 // 最早暂缓聚合的未来请求时间
 	secretSeq    uint64
 	redactedBase map[string]any
 	basePayload  map[string]any
 	bucketsStart []int64
 }
-
 
 var modelWindowCache struct {
 	sync.Mutex
@@ -657,6 +658,10 @@ func statsNextBucket(at time.Time, period string) time.Time {
 
 // 只读且走既有管理鉴权。UTC+8 日历日，周从周一开始；end 为包含的结束日。
 func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
+	handleWebUIStatsAt(w, r, time.Now())
+}
+
+func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "统计接口只读，仅支持 GET")
 		return
@@ -670,7 +675,8 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "时间维度只能是 hour/day/week/month")
 		return
 	}
-	now := time.Now().In(statsZone)
+	now = now.In(statsZone)
+	nowMS := now.UnixMilli()
 	to := statsBucketStart(now, "day").AddDate(0, 0, 1)
 	from := to.AddDate(0, 0, -30)
 	switch period {
@@ -697,20 +703,21 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		}
 		to = t.AddDate(0, 0, 1)
 	}
-	if !from.Before(to) || to.Sub(from) > 10*366*24*time.Hour {
-		writeJSONError(w, http.StatusBadRequest, "日期范围无效或超过10年")
+	// end 包含当天，to 是次日零点。按日历年确定上限，覆盖闰年的 8784 小时。
+	if !from.Before(to) {
+		writeJSONError(w, http.StatusBadRequest, "开始日期不能晚于结束日期")
+		return
+	}
+	if to.After(from.AddDate(1, 0, 0)) {
+		writeJSONError(w, http.StatusBadRequest, "统计范围最多 1 年，起止日期均计入")
 		return
 	}
 	buckets := []statsBucket{}
 	index := map[int64]int{}
 	for at := statsBucketStart(from, period); at.Before(to); at = statsNextBucket(at, period) {
-		if len(buckets) >= 800 {
-			writeJSONError(w, http.StatusBadRequest, "时间桶超过800，请缩小范围或选择日/周/月")
-			return
-		}
 		label := at.Format("2006-01-02")
 		if period == "hour" {
-			label = at.Format("01-02 15:00")
+			label = at.Format("2006-01-02 15:00") + " UTC+8"
 		} else if period == "month" {
 			label = at.Format("2006-01")
 		}
@@ -744,6 +751,8 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 			statsQueryCache.revision == rev &&
 			statsQueryCache.queryKey == queryKey &&
 			statsQueryCache.nowBucketMS == nowBucketMS &&
+			(statsQueryCache.latestAt == 0 || nowMS >= statsQueryCache.latestAt) &&
+			(statsQueryCache.nextAt == 0 || nowMS < statsQueryCache.nextAt) &&
 			statsQueryCache.secretSeq == curSeq {
 			cachedPayload := make(map[string]any, len(statsQueryCache.redactedBase)+2)
 			for k, v := range statsQueryCache.redactedBase {
@@ -753,7 +762,6 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 			statsQueryCache.Unlock()
 			requestStats.Unlock()
 			futureBuckets := 0
-			nowMS := now.UnixMilli()
 			for _, bs := range bucketStarts {
 				if bs > nowMS {
 					futureBuckets++
@@ -785,6 +793,7 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 	latencyCells := map[string][]statsLatencyCell{}
 	rows := requestStats.document.Requests
 	lo, hi, ordered := statsSliceWindowIndicesLocked(rows, fromMS, toMS)
+	var latestAt, nextAt int64
 	for _, row := range rows[lo:hi] {
 		if (account != "" && row.Account != account) || (!ordered && (row.At < fromMS || row.At >= toMS)) {
 			continue
@@ -792,6 +801,13 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		if site != "" && requestStats.document.Accounts[row.Account].Edition != site {
 			continue
 		}
+		if row.At > nowMS {
+			if nextAt == 0 || row.At < nextAt {
+				nextAt = row.At
+			}
+			continue
+		}
+		latestAt = max(latestAt, row.At)
 		summary.add(row)
 		m := byModel[row.Model]
 		if m == nil {
@@ -860,7 +876,7 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 	bucketStarts := make([]int64, len(buckets))
 	for idx, bucket := range buckets {
 		bucketStarts[idx] = bucket.Start
-		if bucket.Start > now.UnixMilli() {
+		if bucket.Start > nowMS {
 			futureBuckets++
 		}
 	}
@@ -868,7 +884,7 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		"period": period, "account": account, "site": site, "timezone": "Asia/Shanghai",
 		"start": from.Format("2006-01-02"), "end": to.AddDate(0, 0, -1).Format("2006-01-02"),
 		"startedAt": startedAt, "accounts": choices, "summary": summary, "buckets": buckets, "models": models, "modelLatency": modelLatency,
-		"ttftMetric": ttftMetric, "serverTime": now.UnixMilli(), "dataRevision": rev,
+		"ttftMetric": ttftMetric, "serverTime": nowMS, "dataRevision": rev,
 		"storage": map[string]any{"mode": mode, "message": problem, "lastSavedAt": savedAt},
 	}
 	seqBefore := redactionSeq.Load()
@@ -878,6 +894,8 @@ func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 		statsQueryCache.revision = rev
 		statsQueryCache.queryKey = queryKey
 		statsQueryCache.nowBucketMS = nowBucketMS
+		statsQueryCache.latestAt = latestAt
+		statsQueryCache.nextAt = nextAt
 		statsQueryCache.secretSeq = seqBefore
 		statsQueryCache.basePayload = basePayload
 		statsQueryCache.redactedBase = redactedPayload

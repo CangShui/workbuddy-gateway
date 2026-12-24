@@ -584,6 +584,7 @@ workbuddy-gateway serve -models-refresh 0
 | POST | `/v1/messages` | Anthropic Messages API（Claude Code 直连，内部转 Chat 走同一条上游管线） |
 | POST | `/v1/messages/count_tokens` | Anthropic 令牌计数（本地估算，CJK 1 token/字、ASCII 4 字符/token） |
 | GET | `/v1/models`、`/models` | 模型列表，响应头 `X-Model-Source` 标注来源 |
+| GET | `/v1/codex/models` | Codex 原生模型目录，用于 `model_catalog_url` |
 | GET | `/health`、`/ping` | 健康检查，返回 `version`、`model_count`、`model_source` |
 | POST | `/admin/probe` | 供 `probe` 命令调用，**仅接受回环来源** |
 | GET | `/ui/` | 网页控制台静态页面（独立端口，仅 `-webui` 启用时存在） |
@@ -1175,6 +1176,8 @@ workbuddy-gateway serve -auth-dir ./auths
 - **与 dsh 的边界**：采用相同的有效增量判据，但网关起点是收到 HTTP 请求（拿不到 dsh 的 `step/start`），无法计入客户端前置耗时；网关仍按所选时间／账号／模型汇总所有调用，包括辅助请求，不是 dsh 单个会话的平均。非流式时测量上游生成的首 Token，而非客户端收到完整 JSON 的时刻。
 - **历史兼容**：新请求记录带 `ttftMetric: "first_token_v2"`。旧记录的首响应体耗时保留但不参与新 TTFT 平均；Token、积分和历史总耗时仍正常汇总，网页显示被排除的旧口径样本数。新记录的总耗时也以网关请求入口计时，避免排队后出现首Token比总耗时更大的口径冲突。
 - 时间维度按 **UTC+8 日历**：小时对齐整点，**周从周一开始**，月按自然月。请求耗时图里柱形是首 Token、折线是总耗时，每个模型各自一条柱和一条线，只平均该模型自己的调用，不把不同模型合成一条。某个模型在某个时间桶没有调用时，柱形不画，折线跨过空桶连接相邻样本，**不伪造 0ms**；鼠标悬浮可查看该时间桶的逐模型读数。上方摘要卡里的平均总耗时和平均首 Token 仍是当前范围内全部调用的平均值。
+- 小时图的悬浮提示显示完整日期、小时和 UTC+8。总览仅汇总完成时间截至本次查询服务器时间的请求，当前小时显示截至查询时的用量。
+- 小时、日、周、月均可查询连续一年，起止日期都计入。例如 2026-01-01 至 2026-12-31 共 8,760 小时，2024 全年共 8,784 小时。超过一年或日期倒置时，图表沿用上次成功查询的日期和数据。
 - **只统计本功能启用后的请求**，不回溯历史日志，也不补造数据。
 
 ### 网页总览页

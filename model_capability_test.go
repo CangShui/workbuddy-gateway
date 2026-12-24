@@ -39,6 +39,56 @@ func capabilityByID(t *testing.T, body []byte, id string) map[string]any {
 	return nil
 }
 
+func TestModelCatalogEndpointsUseSeparateFormats(t *testing.T) {
+	isolatedGatewayConfig(t)
+	const key = "catalog-test-key"
+	if err := applyGatewayConfig(gatewayFileConfig{APIKeyEnabled: true, APIKey: key}); err != nil {
+		t.Fatal(err)
+	}
+	resetModelFilter()
+	t.Cleanup(resetModelFilter)
+	withCatalog(t, map[string][]catalogModel{"cn": {
+		{ID: "codex-model", MaxInputTokens: 128000, ContextDefaultLength: 64000},
+		{ID: "blocked-model"},
+	}})
+	setModelFilter([]string{"blocked-model"}, nil)
+	api := newAPIHandler()
+	readCatalog := func(path string) map[string]json.RawMessage {
+		t.Helper()
+		if rec := adminRequest(api, http.MethodGet, path, "", ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s without key: status=%d", path, rec.Code)
+		}
+		rec := adminRequest(api, http.MethodGet, path, key, "")
+		if rec.Code != http.StatusOK || rec.Header().Get("X-Model-Source") != modelSourceLabel("test") {
+			t.Fatalf("%s: status=%d headers=%v", path, rec.Code, rec.Header())
+		}
+		var catalog map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &catalog); err != nil {
+			t.Fatal(err)
+		}
+		return catalog
+	}
+	for _, path := range []string{"/v1/models", "/models"} {
+		openAI := readCatalog(path)
+		var data []struct{ ID string }
+		if len(openAI) != 2 || string(openAI["object"]) != `"list"` || json.Unmarshal(openAI["data"], &data) != nil || len(data) != 1 || data[0].ID != "codex-model" {
+			t.Fatalf("%s: invalid OpenAI catalog: %s", path, openAI)
+		}
+	}
+	codex := readCatalog("/v1/codex/models")
+	var models []map[string]any
+	if len(codex) != 1 || json.Unmarshal(codex["models"], &models) != nil || len(models) != 1 {
+		t.Fatalf("invalid Codex catalog: %s", codex)
+	}
+	model := models[0]
+	if model["slug"] != "codex-model" || model["supported_in_api"] != true || model["visibility"] != "list" {
+		t.Fatalf("invalid Codex model: %#v", model)
+	}
+	if model["context_window"] != float64(64000) || model["max_context_window"] != float64(128000) {
+		t.Fatalf("invalid Codex context window: %#v", model)
+	}
+}
+
 func callModels(t *testing.T) []byte {
 	t.Helper()
 	rec := httptest.NewRecorder()

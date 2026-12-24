@@ -22,6 +22,7 @@ func newAPIHandler() http.Handler {
 	mux.HandleFunc("/v1/messages/count_tokens", handleCountTokens)
 	mux.HandleFunc("/v1/models", handleModels)
 	mux.HandleFunc("/models", handleModels)
+	mux.HandleFunc("/v1/codex/models", handleCodexModels)
 	// DSH Search / Fetch API compatibility.
 	mux.HandleFunc("/v1/search", handleWebSearch)
 	mux.HandleFunc("/v1/fetch", handleWebFetch)

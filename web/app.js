@@ -278,7 +278,7 @@
     state.statsRenderKey = "";
     hideAllStatsChartHover();
     statsChartControllers = [];
-    ["usageSummary", "usageChart", "latencyChart", "statsInfo", "statsRange"].forEach(function (id) {
+    ["usageSummary", "usageChart", "latencyChart", "statsInfo", "statsRange", "statsDisplayedDates"].forEach(function (id) {
       $(id).textContent = "";
       $(id)._sourceHTML = "";
       $(id)._chartModel = null;
@@ -604,6 +604,7 @@
     // 窄屏把日期缩成 MM-DD；刻度数量按可用宽度反推，避免标签互相重叠。
     var narrow = width < 520;
     var tickLabel = function (text) {
+      if (/^\d{4}-\d{2}-\d{2} \d{2}:00 UTC\+8$/.test(text)) return text.slice(5, 16);
       return narrow && /^\d{4}-\d{2}-\d{2}$/.test(text) ? text.slice(5) : text;
     };
     var widest = 0;
@@ -644,7 +645,7 @@
       out += '<text class="chart-label" text-anchor="' + t.anchor + '" x="' + t.tx + '" y="' + (height - 12) + '">' +
         esc(tickLabel(buckets[t.i].label)) + '</text>';
     });
-    var model = {width: width, height: height, left: left, top: top, plotW: plotW, plotH: plotH, count: buckets.length, buckets: []};
+    var model = {width: width, height: height, left: left, top: top, plotW: plotW, plotH: plotH, count: buckets.length};
     if (bars.length) {
       // 柱组必须居中在该桶折线点的时间位置上，否则柱会比线偏半个桶位；
       // 只做 SVG 边界保护，正常尺寸下不会触发。
@@ -677,13 +678,17 @@
         }
         var xx = x(i), yy = yLeft(value);
         points.push((points.length ? "L" : "M") + xx.toFixed(2) + "," + yy.toFixed(2));
-        out += '<circle class="series-' + s.color + '" cx="' + xx.toFixed(2) + '" cy="' + yy.toFixed(2) +
-          '" r="' + (buckets.length > 80 ? 1.8 : 3.2) + '"></circle>';
+        if (buckets.length <= plotW || points.length === 1) {
+          out += '<circle class="series-' + s.color + '" cx="' + xx.toFixed(2) + '" cy="' + yy.toFixed(2) +
+            '" r="' + (buckets.length > 80 ? 1.8 : 3.2) + '"></circle>';
+        }
       });
       if (points.length) paths.push(points.join(" "));
       paths.forEach(function (p) { out += '<path class="chart-line series-' + s.color + '" d="' + p + '"/>'; });
     });
-    buckets.forEach(function (b, i) {
+    // 全年可达 8784 小时，大图只在悬停时格式化当前小时的读数。
+    function hoverRow(i) {
+      var b = buckets[i];
       var row = {label: b.label, x: x(i), future: statsBucketIsFuture(b, now), lines: [], bars: []};
       lines.forEach(function (s) {
         var value = lineValue(s, b, i);
@@ -701,8 +706,8 @@
       if (row.future && row.readout) row.readout = row.readout.map(function (item) {
         return {label: item.label, color: item.color, display: "—"};
       });
-      model.buckets.push(row);
-    });
+      return row;
+    }
     // 十字线、命中点和浮层都由同一份几何模型驱动，避免 SVG 缩放后坐标漂移。
     out += '<line class="chart-crosshair" x1="0" y1="0" x2="0" y2="0" visibility="hidden"/>' +
       '<g class="chart-hover-dots">';
@@ -714,8 +719,11 @@
     out += '</svg><div class="chart-tooltip" hidden></div></div>';
     lastBuiltChartModel = model;
     if (buckets.length <= 96) {
+      model.buckets = buckets.map(function (_, i) { return hoverRow(i); });
       return out.replace(/data-chart-model="[^"]*"/, 'data-chart-model="' + esc(JSON.stringify(model)) + '"');
     }
+    model.hoverRow = hoverRow;
+    model.x = x;
     return out;
   }
 
@@ -730,7 +738,7 @@
     if (!model) {
       try { model = JSON.parse(svg.getAttribute("data-chart-model") || "{}"); } catch (_) { return; }
     }
-    if (!model.buckets || !model.buckets.length) return;
+    if (!model.hoverRow && (!model.buckets || !model.buckets.length)) return;
     var area = svg.querySelector(".chart-hover-area");
     var cross = svg.querySelector(".chart-crosshair");
     var dots = svg.querySelectorAll ? svg.querySelectorAll(".chart-hover-dot") : [];
@@ -747,7 +755,7 @@
       plottedIndex = -1;
     };
     var show = function (index, withTooltip, pointer, rect) {
-      var row = model.buckets[index];
+      var row = model.hoverRow ? model.hoverRow(index) : model.buckets[index];
       if (!row) return;
       // Only the active pane needs a tooltip or a size measurement. Build its
       // content once per bucket, not once per physical pointer event.
@@ -821,10 +829,9 @@
           {left: 0, top: 0, width: model.width, height: model.height};
       },
       position: function (index, rect) {
-        var row = model.buckets[index];
-        if (!row) return null;
+        var rowX = model.x ? model.x(index) : model.buckets[index].x;
         var scale = rect.height / model.height;
-        return {x: rect.left + row.x * rect.width / model.width,
+        return {x: rect.left + rowX * rect.width / model.width,
           top: rect.top + model.top * scale, bottom: rect.top + (model.top + model.plotH) * scale};
       }
     };
@@ -965,12 +972,11 @@
     for (var i = 0; i < rows.length; i++) {
       if (statsBucketIsFuture(rows[i], chartNow)) futureCount++;
     }
-    // Server-cached responses carry an explicit dataRevision; synthetic or legacy
-    // payloads without dataRevision fall back to structural digest so in-place test
-    // mutations are never skipped.
+    // A request can cross the server time cutoff without changing the stored revision.
+    // Legacy responses without a revision use the payload itself as the render key.
     if (data.dataRevision !== undefined && data.dataRevision !== null && Number(data.dataRevision) > 0) {
       return [
-        "rev", data.dataRevision, data.period || "", data.start || "", data.end || "",
+        "rev", data.dataRevision, data.summary && data.summary.requests, data.period || "", data.start || "", data.end || "",
         data.account || "", data.site || "", accountChoice || "", chartWidth,
         rows.length, firstStart, lastStart, futureCount
       ].join("|");
@@ -993,6 +999,7 @@
     var chartNow = statsChartNow(data.serverTime);
     var renderKey = computeStatsRenderKey(data, state.statsAccount, chartWidth, chartNow);
     $("statsInfo").textContent = store.message || "";
+    $("statsDisplayedDates").textContent = data.start + " 至 " + data.end + " · UTC+8";
     if (renderKey === state.statsRenderKey) return;
     var currentTTFT = data.ttftMetric === "first_token_v2";
     var tokenTime = function (row) { return currentTTFT ? row.avgTtftMs : null; };
@@ -1108,14 +1115,16 @@
       renderStats(data);
       state.statsLastPoll = Date.now();
     }).catch(function (err) {
-      if (err && err.status === 400 && state.statsAccount) {
+      if (version !== state.statsVersion || key !== state.apiKey) return;
+      if (err && err.status === 400 && err.detail === "账号统计标识不存在" && state.statsAccount) {
         // 上次记住的账号已被删除时，退回全局查询而不是一直报错。
         state.statsAccount = "";
         rememberStatsFilter();
         state.statsVersion++;
         return;
       }
-      if (version === state.statsVersion && key === state.apiKey) $("statsInfo").textContent = "统计读取失败，图表保留上次结果；请检查筛选日期或稍后重试。";
+      state.statsLastPoll = Date.now();
+      $("statsInfo").textContent = state.lastStats ? "查询失败，图表仍显示上次成功查询的日期范围。" : "统计读取失败，请检查日期范围或稍后重试。";
     }).then(function () {
       state.statsPending = false;
       if (version !== state.statsVersion && state.apiKey) return loadStats(true);
@@ -2545,7 +2554,7 @@
     initTheme();
     $("saveKey").addEventListener("click", saveKey);
     $("statsApply").addEventListener("click", function () { changeStatsFilter(false); });
-    $("statsPeriod").addEventListener("change", function () { changeStatsFilter(true); });
+    $("statsPeriod").addEventListener("change", function () { changeStatsFilter(!state.statsDatesTouched); });
     $("statsAccount").addEventListener("change", function () { changeStatsFilter(false); });
     // 图表 viewBox 跟随容器宽度，窗口尺寸变化后重绘一次（用 rAF 合并连续事件）。
     var statsResizePending = false;
