@@ -486,6 +486,8 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 }
 
 .stats-controls .stats-account select { min-width: 220px; }
+.stats-controls .stats-model { max-width: 100%; }
+.stats-model select { width: 210px; max-width: 100%; text-overflow: ellipsis; }
 
 .stats-controls button {
   padding: 7px 16px;

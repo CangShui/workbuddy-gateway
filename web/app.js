@@ -56,6 +56,7 @@
     addAccountPoll: 0,
     addAccountDeadline: 0,
     statsAccount: "",
+    statsModel: "",
     statsDatesTouched: false
   };
 
@@ -289,6 +290,8 @@
     }
     $("statsAccount").innerHTML = '<option value="">全局 · 全部账号</option>';
     $("statsAccount")._sourceHTML = "";
+    $("statsModel").innerHTML = '<option value="">全部模型</option>';
+    $("statsModel")._sourceHTML = "";
     $("statsTable").querySelector("tbody").innerHTML = "";
     $("statsTable").querySelector("tbody")._sourceHTML = "";
     state.accountAlertsGeneration++;
@@ -977,7 +980,7 @@
     if (data.dataRevision !== undefined && data.dataRevision !== null && Number(data.dataRevision) > 0) {
       return [
         "rev", data.dataRevision, data.summary && data.summary.requests, data.period || "", data.start || "", data.end || "",
-        data.account || "", data.site || "", accountChoice || "", chartWidth,
+        data.account || "", data.site || "", accountChoice || "", JSON.stringify([data.model, data.modelChoices]), chartWidth,
         rows.length, firstStart, lastStart, futureCount
       ].join("|");
     }
@@ -999,7 +1002,7 @@
     var chartNow = statsChartNow(data.serverTime);
     var renderKey = computeStatsRenderKey(data, state.statsAccount, chartWidth, chartNow);
     $("statsInfo").textContent = store.message || "";
-    $("statsDisplayedDates").textContent = data.start + " 至 " + data.end + " · UTC+8";
+    $("statsDisplayedDates").textContent = data.start + " 至 " + data.end + " · UTC+8" + (data.model ? " · " + data.model : "");
     if (renderKey === state.statsRenderKey) return;
     var currentTTFT = data.ttftMetric === "first_token_v2";
     var tokenTime = function (row) { return currentTTFT ? row.avgTtftMs : null; };
@@ -1019,6 +1022,15 @@
     if (!siteScope && !(data.accounts || []).some(function (a) { return a.id === choice; })) choice = "";
     $("statsAccount").value = choice;
     state.statsAccount = choice;
+    var modelChoice = state.statsModel || "";
+    var choices = data.modelChoices || [];
+    var missing = modelChoice && choices.indexOf(modelChoice) < 0;
+    if (missing) choices = [modelChoice].concat(choices);
+    setHTMLIfChanged($("statsModel"), '<option value="">全部模型</option>' + choices.map(function (name) {
+      var label = missing && name === modelChoice ? name + "（无调用）" : name;
+      return '<option value="' + esc(name) + '">' + esc(label) + '</option>';
+    }).join(""));
+    $("statsModel").value = modelChoice;
     var coverage = (s.tokenSamples || 0) + "/" + (s.requests || 0) + " 请求有 Token";
     setHTMLIfChanged($("usageSummary"),
       statsCard("总消耗 Token", s.tokenSamples ? statsNumber(s.tokens) : "—", "输入 " + statsNumber(s.inputTokens) +
@@ -1104,6 +1116,7 @@
     var scope = state.statsAccount || "";
     if (scope.indexOf("site:") === 0) params.push("site=" + encodeURIComponent(scope.slice(5)));
     else if (scope) params.push("account=" + encodeURIComponent(scope));
+    if (state.statsModel) params.push("model=" + encodeURIComponent(state.statsModel));
     ["start", "end"].forEach(function (field) {
       var value = $(field === "start" ? "statsStart" : "statsEnd").value;
       if (value) params.push(field + "=" + encodeURIComponent(value));
@@ -1140,6 +1153,7 @@
       state.statsDatesTouched = false;
     }
     state.statsAccount = $("statsAccount").value || "";
+    state.statsModel = $("statsModel").value || "";
     rememberStatsFilter();
     return loadStats(true);
   }
@@ -1219,6 +1233,7 @@
       return {
         period: periods.indexOf(saved.period) > -1 ? saved.period : "",
         account: typeof saved.account === "string" ? saved.account : "",
+        model: typeof saved.model === "string" ? saved.model : "",
         start: typeof saved.start === "string" ? saved.start : "",
         end: typeof saved.end === "string" ? saved.end : ""
       };
@@ -1229,6 +1244,7 @@
     return writeCookieRaw(STATS_FILTER_COOKIE, JSON.stringify({
       period: $("statsPeriod").value || "day",
       account: state.statsAccount || "",
+      model: state.statsModel || "",
       start: state.statsDatesTouched ? ($("statsStart").value || "") : "",
       end: state.statsDatesTouched ? ($("statsEnd").value || "") : ""
     }));
@@ -1239,6 +1255,7 @@
     if (!saved) return;
     if (saved.period) $("statsPeriod").value = saved.period;
     state.statsAccount = saved.account;
+    state.statsModel = saved.model;
     if (saved.start || saved.end) {
       $("statsStart").value = saved.start;
       $("statsEnd").value = saved.end;
@@ -2556,6 +2573,7 @@
     $("statsApply").addEventListener("click", function () { changeStatsFilter(false); });
     $("statsPeriod").addEventListener("change", function () { changeStatsFilter(!state.statsDatesTouched); });
     $("statsAccount").addEventListener("change", function () { changeStatsFilter(false); });
+    $("statsModel").addEventListener("change", function () { changeStatsFilter(false); });
     // 图表 viewBox 跟随容器宽度，窗口尺寸变化后重绘一次（用 rAF 合并连续事件）。
     var statsResizePending = false;
     window.addEventListener("resize", function () {

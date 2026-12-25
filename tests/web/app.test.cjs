@@ -1958,6 +1958,36 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
   audit("账号新增与删除通过", {default_name_no_path: true, confirm_required: true});
 });
 
+test("统计按模型与站点组合查询，保留无调用的选择并可恢复全部", async () => {
+  const calls = [];
+  const f = fixture(async (url) => {
+    if (!url.startsWith("/admin/api/stats?")) return response(200, {});
+    calls.push(url);
+    const model = new URL(url, "http://localhost").searchParams.get("model") || "";
+    return response(200, statsPayload({dataRevision: 3, model, modelChoices: ["x+y", "other"],
+      models: model ? [{model}] : statsPayload().models}));
+  });
+  f.review.state.apiKey = "synthetic-admin";
+  f.element("statsAccount").value = "site:cn";
+  const select = f.element("statsModel");
+  select.value = "x+y";
+  await f.review.changeStatsFilter(false);
+  assert.match(calls.at(-1), /site=cn&model=x%2By/);
+  assert.match(select.innerHTML, /other/);
+  const restored = fixture(async () => response(200, {}), new Map(f.cookies));
+  restored.review.initStatsFilter();
+  assert.equal(restored.review.state.statsModel, "x+y");
+  select.value = "other";
+  await f.review.changeStatsFilter(false);
+  assert.match(f.element("statsTable").querySelector("tbody").innerHTML, /other/);
+  f.review.renderStats(statsPayload({model: "other", modelChoices: [], models: []}));
+  assert.equal(select.value, "other");
+  assert.match(select.innerHTML, /无调用/);
+  select.value = "";
+  await f.review.changeStatsFilter(false);
+  assert.doesNotMatch(calls.at(-1), /model=/);
+});
+
 test("统计筛选记进 Cookie：粒度/范围/日期可恢复，失效账号退回全局", async () => {
   const f = fixture(async () => response(200, statsPayload({account: "acc-a"})));
   f.review.state.apiKey = "synthetic-admin";

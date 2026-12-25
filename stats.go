@@ -727,6 +727,7 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 	requestStats.Lock()
 	account := q.Get("account")
 	site := q.Get("site")
+	model := normalizeModelName(q.Get("model"))
 	if site != "" && site != "cn" && site != "intl" {
 		requestStats.Unlock()
 		writeJSONError(w, http.StatusBadRequest, "站点维度只能是 cn 或 intl")
@@ -743,7 +744,7 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 	startedAt, mode, problem, savedAt := requestStats.document.StartedAt, requestStats.mode, requestStats.problem, requestStats.lastSaved
 	fromMS, toMS := from.UnixMilli(), to.UnixMilli()
 	nowBucketMS := statsBucketStart(now, period).UnixMilli()
-	queryKey := fmt.Sprintf("%s|%d|%d|%s|%s", period, fromMS, toMS, account, site)
+	queryKey := fmt.Sprintf("%s|%d|%d|%s|%s|%s", period, fromMS, toMS, account, site, model)
 	if rev > 0 {
 		statsQueryCache.Lock()
 		curSeq := redactionSeq.Load()
@@ -779,6 +780,7 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 		statsQueryCache.Unlock()
 	}
 	choices := []map[string]string{}
+	modelChoices := map[string]bool{}
 	for id, a := range requestStats.document.Accounts {
 		choices = append(choices, map[string]string{"id": id, "file": a.File, "edition": a.Edition})
 	}
@@ -808,6 +810,14 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 			continue
 		}
 		latestAt = max(latestAt, row.At)
+		// 候选项仅受时间和账号范围限制，选定模型后仍能切换到其他模型。
+		row.Model = normalizeModelName(row.Model)
+		if row.Model != "" {
+			modelChoices[row.Model] = true
+		}
+		if model != "" && row.Model != model {
+			continue
+		}
 		summary.add(row)
 		m := byModel[row.Model]
 		if m == nil {
@@ -844,6 +854,11 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 		m.average()
 		models = append(models, m)
 	}
+	modelList := make([]string, 0, len(modelChoices))
+	for name := range modelChoices {
+		modelList = append(modelList, name)
+	}
+	sort.Strings(modelList)
 	sort.Slice(models, func(i, j int) bool {
 		if models[i].Tokens != models[j].Tokens {
 			return models[i].Tokens > models[j].Tokens
@@ -881,7 +896,7 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 		}
 	}
 	basePayload := map[string]any{
-		"period": period, "account": account, "site": site, "timezone": "Asia/Shanghai",
+		"period": period, "account": account, "site": site, "model": model, "modelChoices": modelList, "timezone": "Asia/Shanghai",
 		"start": from.Format("2006-01-02"), "end": to.AddDate(0, 0, -1).Format("2006-01-02"),
 		"startedAt": startedAt, "accounts": choices, "summary": summary, "buckets": buckets, "models": models, "modelLatency": modelLatency,
 		"ttftMetric": ttftMetric, "serverTime": nowMS, "dataRevision": rev,

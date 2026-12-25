@@ -444,6 +444,41 @@ func TestStatsBucketsUseUTC8AndIsolateAccounts(t *testing.T) {
 
 // 明细按模型排名：只列有调用的模型，用量（Token）多的在前，
 // Token 未知的按请求数兜底，且跟随账号与时间范围过滤。
+func TestStatsModelFilter(t *testing.T) {
+	resetStatsState(t)
+	now := time.Date(2026, 10, 14, 12, 0, 0, 0, statsZone)
+	requestStats.Lock()
+	requestStats.revision = 1
+	requestStats.document.Accounts["a"] = statsAccount{Edition: "cn"}
+	requestStats.document.Accounts["b"] = statsAccount{Edition: "intl"}
+	requestStats.document.Requests = []statsRequest{
+		statsTestRequest("a", "x", now, int64p(10), float64p(1)),
+		statsTestRequest("a", "xy", now, int64p(20), float64p(2)),
+		statsTestRequest("b", "x", now, int64p(40), float64p(4)),
+		statsTestRequest("a", "future", now.Add(time.Minute), nil, nil),
+	}
+	requestStats.Unlock()
+	for _, tc := range []struct {
+		query  string
+		tokens float64
+		count  int
+	}{
+		{"site=cn&model=X", 10, 1}, {"site=cn&model=x", 10, 1},
+		{"site=cn&model=xy", 20, 1}, {"site=cn&model=missing", 0, 0},
+		{"account=a", 30, 2}, {"model=x", 50, 1},
+	} {
+		code, data := statsQueryAt(t, "start=2026-10-14&end=2026-10-14&"+tc.query, now)
+		if code != 200 || data["summary"].(map[string]any)["tokens"] != tc.tokens ||
+			data["buckets"].([]any)[0].(map[string]any)["tokens"] != tc.tokens ||
+			len(data["models"].([]any)) != tc.count || len(data["modelLatency"].([]any)) != tc.count {
+			t.Fatalf("%s: %v", tc.query, data)
+		}
+		if got := data["modelChoices"].([]any); len(got) != 2 || got[0] != "x" || got[1] != "xy" {
+			t.Fatalf("%s choices: %v", tc.query, got)
+		}
+	}
+}
+
 func TestStatsModelRanking(t *testing.T) {
 	chdirTemp(t)
 	resetStatsState(t)
@@ -496,6 +531,11 @@ func TestStatsModelRanking(t *testing.T) {
 		t.Fatalf("status=%d", code)
 	} else if got := names(body); len(got) != 5 || got[0] != "big-model" {
 		t.Fatalf("全局排名错误: %v", got)
+	}
+	if code, body := statsQuery(t, "period=day&model=mid-model&start="+today+"&end="+today); code != http.StatusOK {
+		t.Fatalf("模型筛选 status=%d", code)
+	} else if got := names(body); len(got) != 1 || got[0] != "mid-model" {
+		t.Fatalf("模型筛选错误: %v", got)
 	}
 }
 
