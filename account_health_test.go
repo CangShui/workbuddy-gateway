@@ -159,14 +159,14 @@ func TestAccountAlertNewestFirstWithoutSeverityPriority(t *testing.T) {
 	off := false
 	rows := []accountSnapshot{
 		{Path: "old-urgent.json", State: "disabled"},
-		{Path: "new-notice.json", State: "active", SchedulingEnabled: &off},
+		{Path: "new-warning.json", State: "active", SchedulingEnabled: &off},
 		{Path: "middle-important.json", State: "expired"},
 		{Path: "same-time.json", State: "paid_exhausted", SchedulingEnabled: &off},
 	}
 	scan := accountAlertScan{Events: map[string]accountLogEvent{}}
 	for _, event := range []accountLogEvent{
 		{At: 100, Account: "old-urgent.json", State: "disabled"},
-		{At: 500, Account: "new-notice.json", State: "paused"},
+		{At: 500, Account: "new-warning.json", State: "paused"},
 		{At: 300, Account: "middle-important.json", State: "expired"},
 		{At: 300, Account: "same-time.json", State: "paused"},
 		{At: 300, Account: "same-time.json", State: "paid_exhausted"},
@@ -174,7 +174,7 @@ func TestAccountAlertNewestFirstWithoutSeverityPriority(t *testing.T) {
 		scan.Events[event.Account+"\x00"+event.State] = event
 	}
 	alerts, missing := currentAccountAlerts(rows, scan)
-	want := []string{"new-notice.json/paused", "middle-important.json/expired",
+	want := []string{"new-warning.json/paused", "middle-important.json/expired",
 		"same-time.json/paid_exhausted", "same-time.json/paused", "old-urgent.json/disabled"}
 	if missing != 0 || len(alerts) != len(want) {
 		t.Fatalf("alerts=%+v missing=%d", alerts, missing)
@@ -184,8 +184,12 @@ func TestAccountAlertNewestFirstWithoutSeverityPriority(t *testing.T) {
 			t.Fatalf("position %d got=%s want=%s; severity must not override timestamp", i, got, want[i])
 		}
 	}
-	if alerts[0].Severity != "notice" || alerts[len(alerts)-1].Severity != "urgent" {
+	if alerts[0].Severity != "warning" || alerts[len(alerts)-1].Severity != "urgent" {
 		t.Fatal("new ordering must preserve severity labels")
+	}
+	rows[1].Alerts = []accountAlertMark{{State: "paused", At: 500}}
+	if got := currentAlertsFromSnapshot(rows[1:2]); len(got) != 1 || got[0].Severity != "warning" || got[0].Label != "账号停用" {
+		t.Fatalf("快照中的账号停用应为注意级别: %+v", got)
 	}
 	// Recovery removes only the resolved category. Global pause remains.
 	rows[3].State = "active"
@@ -368,4 +372,65 @@ func TestSnapshotAlertsPreferInlineAndHideRecovered(t *testing.T) {
 	if got := currentAlertsFromSnapshot(rows); len(got) != 0 {
 		t.Fatalf("恢复后必须不再展示: %+v", got)
 	}
+}
+
+func TestModelCooldownAlertsNoticeBeijingAndExpiry(t *testing.T) {
+	accountAlertMarks.Lock()
+	oldCurrent, oldLast := accountAlertMarks.current, accountAlertMarks.last
+	accountAlertMarks.current, accountAlertMarks.last = map[string]accountAlertMark{}, map[string]string{}
+	accountAlertMarks.Unlock()
+	t.Cleanup(func() {
+		accountAlertMarks.Lock()
+		accountAlertMarks.current, accountAlertMarks.last = oldCurrent, oldLast
+		accountAlertMarks.Unlock()
+	})
+	base := time.Now().Unix()
+	// 使用下一个 UTC 日的 13:00，确保测试运行时冷却仍有效。
+	tomorrow := time.Unix(base, 0).UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	until := tomorrow.Add(13 * time.Hour).Unix()
+	date := tomorrow.Format("2006-01-02")
+	rows := []accountSnapshot{{
+		Path: "a.json", State: "active",
+		ModelStates: map[string]modelStateSnapshot{
+			"Model-X":       {CooldownUntil: until},
+			"expired-model": {CooldownUntil: base - 1},
+		},
+	}}
+	marks := recordAccountAlertMarks(rows, base, "mc-test")
+	if len(marks["a.json"]) != 1 {
+		t.Fatalf("只应有一个仍生效的单模型冷却: %+v", marks)
+	}
+	rows[0].Alerts = marks["a.json"]
+	alerts := currentAlertsFromSnapshot(rows)
+	if len(alerts) != 1 || alerts[0].Severity != "notice" || alerts[0].Label != "模型冷却" ||
+		alerts[0].CooldownUntil != until || !strings.Contains(alerts[0].Message, "model-x") ||
+		!strings.Contains(alerts[0].Message, date+" 21:00:00") || !strings.Contains(alerts[0].Message, "UTC+8") {
+		t.Fatalf("单模型冷却告警字段或北京时间不正确: %+v", alerts)
+	}
+	// 截止时间延长应更新告警而不丢失模型身份；到期后自动消失。
+	delete(rows[0].ModelStates, "Model-X")
+	rows[0].ModelStates["model-x"] = modelStateSnapshot{CooldownUntil: until + 600}
+	marks2 := recordAccountAlertMarks(rows, base+60, "mc-test")
+	rows[0].Alerts = marks2["a.json"]
+	if got := currentAlertsFromSnapshot(rows); len(got) != 1 || got[0].CooldownUntil != until+600 ||
+		!strings.Contains(got[0].Message, date+" 21:10:00") {
+		t.Fatalf("延长冷却截止时间后未更新: %+v", got)
+	}
+	rows[0].ModelStates = nil
+	rows[0].Alerts = recordAccountAlertMarks(rows, base+120, "mc-test")["a.json"]
+	if got := currentAlertsFromSnapshot(rows); len(got) != 0 {
+		t.Fatalf("冷却恢复后必须移除告警: %+v", got)
+	}
+	// 无快照内联标记（兼容补全）和日志扫描回退路径也生成提示级告警。
+	if got := currentAccountAlertsMustNotice(rows, base, until); !got {
+		t.Fatal("兼容路径未生成提示级模型冷却告警")
+	}
+}
+
+func currentAccountAlertsMustNotice(rows []accountSnapshot, now, until int64) bool {
+	rows[0].ModelStates = map[string]modelStateSnapshot{"model-y": {CooldownUntil: until}}
+	got := currentAlertsFromSnapshot(rows)
+	legacy, _ := currentAccountAlerts(rows, accountAlertScan{Events: map[string]accountLogEvent{}})
+	return len(got) == 1 && got[0].Severity == "notice" && got[0].CooldownUntil == until &&
+		len(legacy) == 1 && legacy[0].Severity == "notice" && strings.Contains(legacy[0].Message, "model-y")
 }

@@ -173,6 +173,33 @@ func newTestAccount(t *testing.T, access, refresh string) *Account {
 	return &Account{Path: path, Auth: sa, Edition: "cn"}
 }
 
+func TestRefreshExpiryEvidence(t *testing.T) {
+	chdirTemp(t)
+	exp := time.Now().Add(2 * time.Hour).Unix()
+	token := makeTestJWT(t, map[string]any{"exp": exp})
+	body, err := json.Marshal(map[string]any{"code": 0, "data": map[string]any{"accessToken": token, "refreshToken": "rotated-opaque"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshTestServer(t, func(int) (int, string) { return 200, string(body) })
+	acc := newTestAccount(t, "old", "old-refresh")
+	acc.Auth.Auth.RefreshExpiresAt = exp + 600
+	if err := refreshAccountToken(acc, "单元测试", "expiry"); err != nil {
+		t.Fatal(err)
+	}
+	if acc.Auth.Auth.ExpiresAt != exp || acc.Auth.Auth.RefreshExpiresAt != 0 {
+		t.Fatal("未按新令牌确定期限")
+	}
+	if expiryChange(token, exp-60, token, exp+60) != "基本不变" ||
+		expiryChange("a", exp, "b", exp) != "基本不变" ||
+		expiryChange("a", exp, "b", exp+5) != "基本不变" ||
+		expiryChange("a", exp, "b", exp+86400) != "延长86400秒" ||
+		expiryChange("a", exp, "b", exp-60) != "缩短60秒" ||
+		expiryChange("a", exp, "b", 0) != "未知" {
+		t.Fatal("期限变化判定错误")
+	}
+}
+
 func TestRefreshPersistsRenewalMetadata(t *testing.T) {
 	chdirTemp(t)
 	refreshTestServer(t, func(int) (int, string) {

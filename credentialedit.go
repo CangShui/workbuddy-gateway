@@ -197,6 +197,7 @@ func saveEditedCredential(ctx context.Context, target, revision, content, trace 
 	if identityChanged {
 		acc.QuotaKnown, acc.QuotaExhausted, acc.IsPaidUser = false, false, false
 		acc.QuotaUnlimited = false
+		acc.creditSinceQuota = 0
 		acc.QuotaTotal, acc.QuotaUsed, acc.QuotaRemaining = 0, 0, 0
 		acc.PlanLabel, acc.PlanCheckedAt, acc.PlanStale = "", 0, true
 		acc.ModelStates = nil

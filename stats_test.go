@@ -662,6 +662,86 @@ func TestStatsBucketStartBoundaries(t *testing.T) {
 }
 
 // 账号身份变化（UID / 企业 ID / 站点）必须换统计标识，避免继承旧账本。
+func TestStatsBalanceScopeAndRefresh(t *testing.T) {
+	resetStatsState(t)
+	a := &Account{Path: "a.json", Auth: &StoredAuth{Edition: "cn"}, QuotaKnown: true, QuotaRemaining: 12.5}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{Edition: "intl"}, QuotaKnown: true, QuotaRemaining: 7.25}
+	accountMu.Lock()
+	old := accounts
+	accounts = []*Account{a, b, {Path: "c.json", Auth: &StoredAuth{Edition: "cn"}, QuotaRemaining: 99}}
+	id, view := statsAccountIDLocked(a)
+	accountMu.Unlock()
+	t.Cleanup(func() { accountMu.Lock(); accounts = old; accountMu.Unlock() })
+	requestStats.Lock()
+	requestStats.revision = 1
+	requestStats.document.Accounts[id] = view
+	requestStats.document.Accounts["old"] = view
+	requestStats.Unlock()
+	check := func(scope string, credits, known, unlimited, total float64) {
+		t.Helper()
+		code, data := statsQuery(t, "start=2025-01-01&end=2025-01-01&model=unused&"+scope)
+		bal, ok := data["balance"].(map[string]any)
+		if code != 200 || !ok || bal["credits"] != credits || bal["known"] != known || bal["unlimited"] != unlimited || bal["total"] != total {
+			t.Fatalf("scope=%s status=%d balance=%v", scope, code, bal)
+		}
+	}
+	check("", 19.75, 2, 0, 3)
+	check("site=cn", 12.5, 1, 0, 2)
+	check("site=intl", 7.25, 1, 0, 1)
+	check("account=old", 0, 0, 0, 0)
+	check("account="+id, 12.5, 1, 0, 1)
+	accountMu.Lock()
+	a.QuotaRemaining = 0
+	b.QuotaRemaining, b.QuotaUnlimited = -1, true
+	accountMu.Unlock()
+	check("account="+id, 0, 1, 0, 1)
+	check("", 0, 1, 1, 3)
+}
+
+func TestStatsRemovedAccountsLast(t *testing.T) {
+	resetStatsState(t)
+	accountMu.Lock()
+	old := accounts
+	a := &Account{Path: "a.json", Auth: &StoredAuth{Account: StoredAccount{UID: "old"}}}
+	b := &Account{Path: "b.json", Auth: &StoredAuth{}, Disabled: true}
+	accounts = []*Account{a, b}
+	id, view := statsAccountIDLocked(a)
+	bid, bview := statsAccountIDLocked(b)
+	accountMu.Unlock()
+	t.Cleanup(func() { accountMu.Lock(); accounts = old; accountMu.Unlock() })
+	requestStats.Lock()
+	requestStats.revision = 1
+	requestStats.document.Accounts[id] = view
+	requestStats.document.Accounts[bid] = bview
+	requestStats.Unlock()
+	check := func(removed bool) {
+		t.Helper()
+		code, data := statsQuery(t, "account="+id)
+		if code != 200 || data["account"] != id {
+			t.Fatalf("historical scope lost: %d", code)
+		}
+		rows := data["accounts"].([]any)
+		i := 0
+		if removed {
+			i = 1
+		}
+		row, other := rows[i].(map[string]any), rows[1-i].(map[string]any)
+		if row["id"] != id || row["deleted"] != removed || other["id"] != bid || other["deleted"] != false {
+			t.Fatalf("wrong status/order: %v", rows)
+		}
+	}
+	check(false)
+	accountMu.Lock()
+	a.Auth.Account.UID = "replacement"
+	accountMu.Unlock()
+	check(true)
+	check(true)
+	accountMu.Lock()
+	a.Auth.Account.UID = "old"
+	accountMu.Unlock()
+	check(false)
+}
+
 func TestStatsAccountIdentityFollowsCredentials(t *testing.T) {
 	accountMu.Lock()
 	defer accountMu.Unlock()

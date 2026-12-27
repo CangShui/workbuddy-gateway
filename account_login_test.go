@@ -177,6 +177,37 @@ func TestAccountAddEndpointValidatesInputWithoutUpstream(t *testing.T) {
 	}
 }
 
+func TestAccountAddDoneSuggestsNextAvailableFile(t *testing.T) {
+	chdirTemp(t)
+	s := &loginSession{ID: newLoginSessionID(), File: "workbuddy1.json", status: "pending"}
+	loginSessionsMu.Lock()
+	loginSessions[s.ID] = s
+	loginSessionsMu.Unlock()
+	defer forgetLoginSession(s.ID)
+	query := func() map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handleWebUIAccountAdd(rec, httptest.NewRequest(http.MethodGet, "/admin/api/account-add?id="+s.ID, nil))
+		var data map[string]any
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &data) != nil {
+			t.Fatalf("login status: %d %s", rec.Code, rec.Body)
+		}
+		return data
+	}
+	if query()["defaultFile"] != nil {
+		t.Fatal("等待扫码时不应切换凭据名")
+	}
+	for _, name := range []string{s.File, "workbuddy2.json.disabled", "workbuddy4.json"} {
+		if err := os.WriteFile(name, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.finish("done", "", nil, s.File)
+	if data := query(); data["savedAs"] != s.File || data["defaultFile"] != "workbuddy3.json" {
+		t.Fatalf("保存后应跳过占用编号并填补空缺: %v", data)
+	}
+}
+
 func TestLoginSessionSnapshotReportsRemainingTime(t *testing.T) {
 	s := &loginSession{
 		ID: "login-snapshot-test", Site: "cn", File: "workbuddy1.json",

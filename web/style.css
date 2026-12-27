@@ -536,6 +536,7 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 }
 
 .usage-metric.credit .usage-label::before { background: var(--series-credit); }
+.usage-metric.remaining .usage-label::before { background: var(--brand); }
 .usage-metric.first .usage-label::before { background: var(--series-first); }
 .usage-metric.neutral .usage-label::before { background: var(--text-muted); }
 

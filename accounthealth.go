@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -58,7 +59,51 @@ var accountAlertRules = map[string]accountAlertRule{
 	"expired":        {"账号过期", "important", "访问令牌已过期，请检查自动续期结果或重新登录。"},
 	"paid_exhausted": {"积分用尽", "important", "已确认账号额度耗尽，收费模型暂不可用；等待额度恢复。"},
 	"cooldown":       {"账号冷却", "warning", "账号触发频率限制，冷却期间暂不调度，请等待自动恢复。"},
-	"paused":         {"账号停用", "notice", "该账号被全局调度规则停用；这不是授权失效，可在账号池恢复。"},
+	"paused":         {"账号停用", "warning", "该账号被全局调度规则停用；这不是授权失效，可在账号池恢复。"},
+	"model_cooldown": {"模型冷却", "notice", "单个模型触发频率限制，其他模型仍可调度。"},
+}
+
+const modelCooldownStatePrefix = "model_cooldown:"
+
+func modelCooldownState(model string) string {
+	return modelCooldownStatePrefix + normalizeModelName(model)
+}
+
+func modelFromCooldownState(state string) (string, bool) {
+	if !strings.HasPrefix(state, modelCooldownStatePrefix) {
+		return "", false
+	}
+	model := normalizeModelName(strings.TrimPrefix(state, modelCooldownStatePrefix))
+	return model, model != ""
+}
+
+// activeModelCooldowns 返回当前仍在冷却中的单模型截止时间（Unix 秒），已到期或无效项自动排除。
+func activeModelCooldowns(acc accountSnapshot, now int64) map[string]int64 {
+	out := map[string]int64{}
+	for model, state := range acc.ModelStates {
+		model = normalizeModelName(model)
+		if model != "" && state.CooldownUntil > now {
+			out[model] = state.CooldownUntil
+		}
+	}
+	return out
+}
+
+func formatAlertBeijingTime(unix int64) string {
+	if unix <= 0 {
+		return "-"
+	}
+	return time.Unix(unix, 0).In(statsZone).Format("2006-01-02 15:04:05")
+}
+
+func modelCooldownAlertView(account, model string, at, until int64, logFile string, logOffset int64) accountAlertView {
+	rule := accountAlertRules["model_cooldown"]
+	return accountAlertView{
+		Account: account, State: modelCooldownState(model), Label: rule.Label, Severity: rule.Severity,
+		Message: fmt.Sprintf("模型 %s 触发单模型频率限制，冷却至 %s（北京时间 UTC+8）。到期自动恢复，其他模型仍可调度。",
+			model, formatAlertBeijingTime(until)),
+		At: at, CooldownUntil: until, LogFile: logFile, LogOffset: logOffset,
+	}
 }
 
 func accountAlertKinds(acc accountSnapshot) []string {
@@ -77,11 +122,12 @@ func accountAlertKinds(acc accountSnapshot) []string {
 }
 
 type accountLogEvent struct {
-	At      int64  `json:"at"`
-	Account string `json:"account"`
-	State   string `json:"state"`
-	Trace   string `json:"trace,omitempty"`
-	File    string `json:"-"`
+	At            int64  `json:"at"`
+	Account       string `json:"account"`
+	State         string `json:"state"`
+	CooldownUntil int64  `json:"cooldownUntil,omitempty"`
+	Trace         string `json:"trace,omitempty"`
+	File          string `json:"-"`
 }
 
 // 仅用于压低重复日志：不建立新的状态文件。启动及状态转换写一条普通日志，
@@ -100,6 +146,9 @@ func parseAccountLogEvent(line, file string) (accountLogEvent, bool) {
 		}
 		event.File = file
 		_, known := accountAlertRules[event.State]
+		if model, ok := modelFromCooldownState(event.State); ok {
+			return event, event.At > 0 && event.Account != "" && event.CooldownUntil > 0 && model != ""
+		}
 		return event, known && event.At > 0 && event.Account != ""
 	}
 	accountBetween := func(suffix string) string {
@@ -249,14 +298,15 @@ var accountAlertCache struct {
 }
 
 type accountAlertView struct {
-	Account   string `json:"account"`
-	State     string `json:"state"`
-	Label     string `json:"label"`
-	Severity  string `json:"severity"`
-	Message   string `json:"message"`
-	At        int64  `json:"at"`
-	LogFile   string `json:"logFile"`
-	LogOffset int64  `json:"logOffset,omitempty"`
+	Account       string `json:"account"`
+	State         string `json:"state"`
+	Label         string `json:"label"`
+	Severity      string `json:"severity"`
+	Message       string `json:"message"`
+	At            int64  `json:"at"`
+	CooldownUntil int64  `json:"cooldownUntil,omitempty"`
+	LogFile       string `json:"logFile"`
+	LogOffset     int64  `json:"logOffset,omitempty"`
 }
 
 func currentAccountAlerts(accs []accountSnapshot, scan accountAlertScan) ([]accountAlertView, int) {
@@ -272,6 +322,9 @@ func currentAccountAlerts(accs []accountSnapshot, scan accountAlertScan) ([]acco
 			rule := accountAlertRules[kind]
 			out = append(out, accountAlertView{Account: acc.Path, State: kind, Label: rule.Label,
 				Severity: rule.Severity, Message: rule.Message, At: event.At, LogFile: event.File})
+		}
+		for model, until := range activeModelCooldowns(acc, time.Now().Unix()) {
+			out = append(out, modelCooldownAlertView(acc.Path, model, 0, until, "", 0))
 		}
 	}
 	// 最新日志在上；等级只决定颜色和标签，不改变排序。

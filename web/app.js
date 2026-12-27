@@ -81,6 +81,18 @@
     return d.toLocaleString("zh-CN", { hour12: false });
   }
 
+  function fmtAlertTime(unix) {
+    if (!unix) return "-";
+    var d = new Date(unix * 1000);
+    if (isNaN(d.getTime())) return "-";
+    var parts = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai", hour12: false, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit"
+    }).formatToParts(d).reduce(function (out, p) { out[p.type] = p.value; return out; }, {});
+    return parts.year + "-" + parts.month + "-" + parts.day + " " +
+      (parts.hour === "24" ? "00" : parts.hour) + ":" + parts.minute + ":" + parts.second;
+  }
+
   function fmtMs(v, has) {
     if (!has || v === undefined || v === null) return "-";
     return v < 1000 ? v + "ms" : (v / 1000).toFixed(1) + "s";
@@ -394,7 +406,16 @@
     var snapshot = state.lastStatus;
     // 日志扫描短缓存期间仍用最新账号快照剔除已恢复项，不把历史故障继续当作当前告警。
     if (snapshot && !snapshot.stale && Array.isArray(snapshot.accounts)) {
+      var nowSec = Math.floor(Date.now() / 1000);
       alerts = alerts.filter(function (a) {
+        var modelPrefix = "model_cooldown:";
+        if (a.state.indexOf(modelPrefix) === 0) {
+          var modelName = a.state.slice(modelPrefix.length);
+          return snapshot.accounts.some(function (acc) {
+            var st = acc.modelStates && acc.modelStates[modelName];
+            return acc.path === a.account && st && st.cooldownUntil > nowSec;
+          });
+        }
         return snapshot.accounts.some(function (acc) {
           return acc.path === a.account && (a.state === "paused" ? acc.schedulingEnabled === false :
             a.state === (acc.state === "quota_exhausted" ? "paid_exhausted" : acc.state));
@@ -408,12 +429,17 @@
     $("accountAlertsInfo").textContent = notes.length ? notes.join("；") + "。" : "";
     var html = alerts.length ? alerts.map(function (a) {
       var level = labels[a.severity] ? a.severity : "notice";
+      var isModelCooldown = a.state && a.state.indexOf("model_cooldown:") === 0;
       var detail = labels[level] + " · " + a.label + " · " + a.account +
-        (a.at ? " · " + fmtTime(a.at) : "") + (a.message ? "\n" + a.message : "");
+        (a.at ? " · 开始 " + fmtAlertTime(a.at) : "") +
+        (isModelCooldown && a.cooldownUntil ? " · 冷却至 " + fmtAlertTime(a.cooldownUntil) : "") +
+        "（均为北京时间 UTC+8）" + (a.message ? "\n" + a.message : "");
+      var title = isModelCooldown ? a.label + " · " + a.state.slice("model_cooldown:".length) : a.label;
+      var timeText = isModelCooldown && a.cooldownUntil ? "冷却至 " + fmtAlertTime(a.cooldownUntil) : fmtAlertTime(a.at);
       return '<article class="account-alert alert-' + level + '" tabindex="0" data-alert-detail="' +
         esc(detail) + '" aria-label="' + esc(detail) + '"><div class="account-alert-head">' +
-        '<span class="alert-priority">' + esc(labels[level]) + '</span><strong>' + esc(a.label) +
-        '</strong><span class="account-alert-file">' + esc(a.account) + '</span><time>' + esc(fmtTime(a.at)) +
+        '<span class="alert-priority">' + esc(labels[level]) + '</span><strong title="' + esc(title) + '">' + esc(title) +
+        '</strong><span class="account-alert-file">' + esc(a.account) + '</span><time title="北京时间 UTC+8">' + esc(timeText) +
         '</time></div></article>';
     }).join("") : '<p class="stats-empty">' + (data.missingLogCount ? "当前存在异常，但扫描范围内暂未找到对应日志" :
       data.stale ? "暂无日志记录，账号状态待确认" : "未发现当前账号异常日志") + '</p>';
@@ -497,7 +523,11 @@
   }
 
   function statsCredit(v) {
-    return Number(v || 0).toLocaleString("zh-CN", {maximumFractionDigits: 4});
+    return statsNumber(v);
+  }
+
+  function creditAmount(v) {
+    return Number(v || 0).toLocaleString("zh-CN", {maximumFractionDigits: 2, useGrouping: false});
   }
 
   function statsDuration(v) {
@@ -507,6 +537,14 @@
   function statsCard(label, value, detail, color) {
     return '<article class="usage-metric ' + color + '"><div class="usage-label">' + esc(label) +
       '</div><div class="usage-value">' + esc(value) + '</div><div class="usage-detail">' + esc(detail) + '</div></article>';
+  }
+
+  function remainingCreditsCard(balance) {
+    var b = balance || {};
+    var value = b.unlimited ? "不限" : (b.known ? statsCredit(b.credits) : "—");
+    var detail = b.total ? "当前余额 · " + (b.known + b.unlimited) + "/" + b.total + " 个账号已查询" : "暂无当前账号余额";
+    if (b.unlimited) detail = b.unlimited + " 个账号不限额" + (b.known ? " · 有限余额 " + statsCredit(b.credits) : "");
+    return statsCard("总剩余积分", value, detail, "remaining");
   }
 
   function statsChartNow(value) {
@@ -981,7 +1019,7 @@
       return [
         "rev", data.dataRevision, data.summary && data.summary.requests, data.period || "", data.start || "", data.end || "",
         data.account || "", data.site || "", accountChoice || "", JSON.stringify([data.model, data.modelChoices]), chartWidth,
-        rows.length, firstStart, lastStart, futureCount
+        rows.length, firstStart, lastStart, futureCount, JSON.stringify(data.balance), JSON.stringify(data.accounts)
       ].join("|");
     }
     var payload = {};
@@ -1016,7 +1054,7 @@
     setHTMLIfChanged($("statsAccount"), scopeOption("", "全局 · 全部账号") +
       scopeOption("site:intl", "国际站 · 全部国际账号") + scopeOption("site:cn", "国内站 · 全部国内账号") +
       (data.accounts || []).map(function (a) {
-        var fileName = a.file.split(/[\\/]/).pop();
+        var fileName = a.deleted ? "已删除" : a.file.split(/[\\/]/).pop();
         return scopeOption(a.id, fileName + " · " + (a.edition === "intl" ? "国际" : "国内") + " · " + a.id.slice(0, 6));
       }).join(""));
     if (!siteScope && !(data.accounts || []).some(function (a) { return a.id === choice; })) choice = "";
@@ -1035,6 +1073,7 @@
     setHTMLIfChanged($("usageSummary"),
       statsCard("总消耗 Token", s.tokenSamples ? statsNumber(s.tokens) : "—", "输入 " + statsNumber(s.inputTokens) +
         " · 输出 " + statsNumber(s.outputTokens) + " · 缓存读取 " + statsNumber(s.cachedTokens), "token") +
+      remainingCreditsCard(data.balance) +
       statsCard("总消耗积分", s.creditSamples ? statsCredit(s.credits) : "—", (s.creditSamples || 0) + "/" + (s.requests || 0) + " 请求有积分 · 仅计 usage.credit", "credit") +
       statsCard("账号调用次数", statsNumber(s.requests), "完整 " + statsNumber(s.success) + " · 失败 / 不完整 " + statsNumber(s.failed), "neutral") +
       statsCard("平均总耗时", statsDuration(s.avgLatencyMs), coverage, "token") +
@@ -1495,6 +1534,12 @@
       state.addAccountId = "";
       state.addAccountDeadline = 0;
       if (status === "done") {
+        clearAddAccountArtifacts();
+        $("addAccountResult").classList.add("hidden");
+        var currentFile = $("addFile").value.trim();
+        if (!currentFile || currentFile === data.savedAs || currentFile === data.file) {
+          $("addFile").value = data.defaultFile || "";
+        }
         $("addAccountStatus").textContent = "登录成功，凭据已保存为 " + (data.savedAs || "") + "，账号池已自动加载。";
         showAlert("账号已添加：" + (data.savedAs || ""), true);
         refreshActive();
@@ -1568,7 +1613,7 @@
     var tb = $("accountsTable").querySelector("tbody");
     var focusTarget = focusedPolicyTarget(tb);
     if (!list.length) {
-      updateTableBody(tb, '<tr><td colspan="16" class="empty">' +
+      updateTableBody(tb, '<tr><td colspan="14" class="empty">' +
         (onlyUsable ? "没有符合条件的可用账号，取消勾选可查看全部账号。" : "暂无账号数据（服务是否已写入状态快照？）") + '</td></tr>');
       return;
     }
@@ -1594,8 +1639,6 @@
         "<td>" + esc((a.planLabel || "-") + (a.planStale ? "（待刷新）" : "")) + "</td>" +
         "<td>" + checkinCell(a) + "</td>" +
         "<td>" + esc(count(a.modelCooldowns)) + "</td>" +
-        "<td>" + esc(fmtTime(a.lastRefreshTime)) + "</td>" +
-        "<td>" + esc(count(a.refreshFailCount)) + "</td>" +
         "<td><button class=\"ghost danger\" type=\"button\" data-account-delete=\"" +
         esc(a.path) + "\">删除</button></td>" +
         "</tr>";
@@ -1608,7 +1651,7 @@
     if (!account.quotaKnown) return "-";
     if (account.quotaUnlimited && (kind === "total" || kind === "remaining")) return "不限";
     var value = kind === "total" ? account.quotaTotal : (kind === "used" ? account.quotaUsed : account.quotaRemaining);
-    return count(value);
+    return creditAmount(value);
   }
 
   // ---- 渲染：模型 --------------------------------------------------------
@@ -1761,7 +1804,7 @@
     if (info.observation) {
       html += "<p class='hint'>最近实测：" + esc(fmtTime(info.observation.updatedAt)) +
         "；" + esc(info.observation.class === "free" ? "免费" : "收费") +
-        (info.observation.credit != null ? "；usage.credit=" + esc(String(info.observation.credit)) : "；旧账本未保存具体积分") + "</p>";
+        (info.observation.credit != null ? "；usage.credit=" + esc(creditAmount(info.observation.credit)) : "；旧账本未保存具体积分") + "</p>";
       if (info.observation.freeUntil) html += "<p class='hint'>该免费样本关联的促销截止：" +
         esc(info.observation.freeUntil) + "；过期后不能继续当作当前免费依据。</p>";
     }

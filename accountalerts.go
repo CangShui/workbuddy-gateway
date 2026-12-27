@@ -14,10 +14,11 @@ import (
 // accountAlertMark 是写进状态快照的精简告警标记：只记状态、首次时间与日志位置，
 // 不复制任何日志正文。页面据此渲染告警，因此不再依赖后台的日志扫描。
 type accountAlertMark struct {
-	State     string `json:"state"`
-	At        int64  `json:"at"`
-	LogFile   string `json:"logFile,omitempty"`
-	LogOffset int64  `json:"logOffset,omitempty"`
+	State         string `json:"state"`
+	At            int64  `json:"at"`
+	CooldownUntil int64  `json:"cooldownUntil,omitempty"`
+	LogFile       string `json:"logFile,omitempty"`
+	LogOffset     int64  `json:"logOffset,omitempty"`
 }
 
 // alertSourceSnapshot 写入快照，用来区分「新版内联告警」与「旧版快照需要回退扫日志」。
@@ -49,10 +50,16 @@ func recordAccountAlertMarks(accs []accountSnapshot, now int64, trace string) ma
 	current := map[string]accountAlertMark{}
 	for _, acc := range accs {
 		kinds := accountAlertKinds(acc)
-		signature := acc.UID + "\x00" + acc.State + "\x00" + strings.Join(kinds, ",")
+		activeModels := activeModelCooldowns(acc, now)
+		modelNames := make([]string, 0, len(activeModels))
+		for model := range activeModels {
+			modelNames = append(modelNames, model)
+		}
+		sort.Strings(modelNames)
+		signature := acc.UID + "\x00" + acc.State + "\x00" + strings.Join(kinds, ",") + "\x00models:" + strings.Join(modelNames, ",")
 		next[acc.Path] = signature
 		changed := accountAlertMarks.last[acc.Path] != signature
-		if len(kinds) == 0 {
+		if len(kinds) == 0 && len(activeModels) == 0 {
 			// 恢复正常也要留一条审计日志，但不再生成告警标记。
 			if changed {
 				if raw, err := json.Marshal(accountLogEvent{At: now, Account: acc.Path, State: acc.State, Trace: trace}); err == nil {
@@ -76,6 +83,21 @@ func recordAccountAlertMarks(accs []accountSnapshot, now int64, trace string) ma
 				mark.LogFile, mark.LogOffset = file, offset
 			}
 			mark.State = kind
+			current[key] = mark
+		}
+		for _, model := range modelNames {
+			until := activeModels[model]
+			state := modelCooldownState(model)
+			key := acc.Path + "\x00" + state
+			mark, seen := accountAlertMarks.current[key]
+			if !seen || mark.At <= 0 || mark.CooldownUntil != until {
+				file, offset := logWriteOffset()
+				event := accountLogEvent{At: now, Account: acc.Path, State: state, CooldownUntil: until, Trace: trace}
+				if raw, err := json.Marshal(event); err == nil {
+					log.Printf("[账号状态] %s", raw)
+				}
+				mark = accountAlertMark{State: state, At: now, CooldownUntil: until, LogFile: file, LogOffset: offset}
+			}
 			current[key] = mark
 		}
 	}
@@ -102,6 +124,9 @@ func sortAccountAlerts(out []accountAlertView) {
 		if out[i].Account != out[j].Account {
 			return out[i].Account < out[j].Account
 		}
+		if out[i].CooldownUntil != out[j].CooldownUntil {
+			return out[i].CooldownUntil < out[j].CooldownUntil
+		}
 		return out[i].State < out[j].State
 	})
 }
@@ -115,7 +140,18 @@ func currentAlertsFromSnapshot(accs []accountSnapshot) []accountAlertView {
 		for _, kind := range accountAlertKinds(acc) {
 			want[kind] = true
 		}
+		activeModels := activeModelCooldowns(acc, time.Now().Unix())
+		seenModels := map[string]bool{}
 		for _, mark := range acc.Alerts {
+			if model, ok := modelFromCooldownState(mark.State); ok {
+				until, active := activeModels[model]
+				if !active || seenModels[model] {
+					continue
+				}
+				seenModels[model] = true
+				out = append(out, modelCooldownAlertView(acc.Path, model, mark.At, until, mark.LogFile, mark.LogOffset))
+				continue
+			}
 			rule, known := accountAlertRules[mark.State]
 			if !known || !want[mark.State] {
 				continue
@@ -123,6 +159,11 @@ func currentAlertsFromSnapshot(accs []accountSnapshot) []accountAlertView {
 			out = append(out, accountAlertView{Account: acc.Path, State: mark.State, Label: rule.Label,
 				Severity: rule.Severity, Message: rule.Message, At: mark.At, LogFile: mark.LogFile,
 				LogOffset: mark.LogOffset})
+		}
+		for model, until := range activeModels {
+			if !seenModels[model] {
+				out = append(out, modelCooldownAlertView(acc.Path, model, 0, until, "", 0))
+			}
 		}
 	}
 	sortAccountAlerts(out)

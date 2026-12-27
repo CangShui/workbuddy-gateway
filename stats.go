@@ -656,6 +656,40 @@ func statsNextBucket(at time.Time, period string) time.Time {
 	}
 }
 
+// 只看当前账号池。历史统计保留已删除或更换身份的凭据，不能用来累加余额。
+func statsPoolSnapshot(account, site string) (map[string]any, map[string]bool, string) {
+	accountMu.Lock()
+	defer accountMu.Unlock()
+	current := make(map[string]bool, len(accounts))
+	var poolKey strings.Builder
+	var credits float64
+	var total, known, unlimited int
+	for _, acc := range accounts {
+		id, _ := statsAccountIDLocked(acc)
+		if id != "" {
+			current[id] = true
+			poolKey.WriteString(id) // 固定长度，账号移除或同名换号时使缓存失效。
+		}
+		if acc == nil || (site != "" && acc.Profile().Key != site) {
+			continue
+		}
+		if account != "" && id != account {
+			continue
+		}
+		total++
+		if !acc.QuotaKnown {
+			continue
+		}
+		if acc.QuotaUnlimited {
+			unlimited++
+		} else {
+			credits += acc.QuotaRemaining
+			known++
+		}
+	}
+	return map[string]any{"credits": credits, "known": known, "unlimited": unlimited, "total": total}, current, poolKey.String()
+}
+
 // 只读且走既有管理鉴权。UTC+8 日历日，周从周一开始；end 为包含的结束日。
 func handleWebUIStats(w http.ResponseWriter, r *http.Request) {
 	handleWebUIStatsAt(w, r, time.Now())
@@ -724,10 +758,12 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 		index[at.UnixMilli()] = len(buckets)
 		buckets = append(buckets, statsBucket{Start: at.UnixMilli(), Label: label})
 	}
-	requestStats.Lock()
 	account := q.Get("account")
 	site := q.Get("site")
 	model := normalizeModelName(q.Get("model"))
+	// 在统计锁外读取账号池，避免与快照写入的锁顺序冲突。
+	balance, current, poolKey := statsPoolSnapshot(account, site)
+	requestStats.Lock()
 	if site != "" && site != "cn" && site != "intl" {
 		requestStats.Unlock()
 		writeJSONError(w, http.StatusBadRequest, "站点维度只能是 cn 或 intl")
@@ -744,7 +780,7 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 	startedAt, mode, problem, savedAt := requestStats.document.StartedAt, requestStats.mode, requestStats.problem, requestStats.lastSaved
 	fromMS, toMS := from.UnixMilli(), to.UnixMilli()
 	nowBucketMS := statsBucketStart(now, period).UnixMilli()
-	queryKey := fmt.Sprintf("%s|%d|%d|%s|%s|%s", period, fromMS, toMS, account, site, model)
+	queryKey := fmt.Sprintf("%s|%d|%d|%s|%s|%s|%s", period, fromMS, toMS, account, site, model, poolKey)
 	if rev > 0 {
 		statsQueryCache.Lock()
 		curSeq := redactionSeq.Load()
@@ -769,6 +805,7 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 				}
 			}
 			cachedPayload["serverTime"] = nowMS
+			cachedPayload["balance"] = balance
 			cachedPayload["storage"] = map[string]any{"mode": mode, "message": redactSensitiveText(problem), "lastSavedAt": savedAt}
 			summary, _ := statsQueryCacheSummary(cachedPayload["summary"])
 			modelLatCount := statsQueryCacheSeriesCount(cachedPayload["modelLatency"])
@@ -779,16 +816,19 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 		}
 		statsQueryCache.Unlock()
 	}
-	choices := []map[string]string{}
+	choices := []map[string]any{}
 	modelChoices := map[string]bool{}
 	for id, a := range requestStats.document.Accounts {
-		choices = append(choices, map[string]string{"id": id, "file": a.File, "edition": a.Edition})
+		choices = append(choices, map[string]any{"id": id, "file": a.File, "edition": a.Edition, "deleted": !current[id]})
 	}
 	sort.Slice(choices, func(i, j int) bool {
-		if choices[i]["file"] == choices[j]["file"] {
-			return choices[i]["id"] < choices[j]["id"]
+		if choices[i]["deleted"] != choices[j]["deleted"] {
+			return !choices[i]["deleted"].(bool)
 		}
-		return choices[i]["file"] < choices[j]["file"]
+		if choices[i]["file"] == choices[j]["file"] {
+			return choices[i]["id"].(string) < choices[j]["id"].(string)
+		}
+		return choices[i]["file"].(string) < choices[j]["file"].(string)
 	})
 	var summary statsTotals
 	byModel := map[string]*statsModelRow{}
@@ -896,7 +936,8 @@ func handleWebUIStatsAt(w http.ResponseWriter, r *http.Request, now time.Time) {
 		}
 	}
 	basePayload := map[string]any{
-		"period": period, "account": account, "site": site, "model": model, "modelChoices": modelList, "timezone": "Asia/Shanghai",
+		"balance": balance,
+		"period":  period, "account": account, "site": site, "model": model, "modelChoices": modelList, "timezone": "Asia/Shanghai",
 		"start": from.Format("2006-01-02"), "end": to.AddDate(0, 0, -1).Format("2006-01-02"),
 		"startedAt": startedAt, "accounts": choices, "summary": summary, "buckets": buckets, "models": models, "modelLatency": modelLatency,
 		"ttftMetric": ttftMetric, "serverTime": nowMS, "dataRevision": rev,

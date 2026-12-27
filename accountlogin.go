@@ -508,7 +508,11 @@ func handleWebUIAccountAdd(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "登录会话不存在或已结束，请重新获取登录接口")
 			return
 		}
-		writeAdminData(w, r, s.snapshot())
+		body := s.snapshot()
+		if body["status"] == "done" {
+			body["defaultFile"] = suggestCredentialFileName()
+		}
+		writeAdminData(w, r, body)
 	case http.MethodPost:
 		var input struct {
 			Site string `json:"site"`

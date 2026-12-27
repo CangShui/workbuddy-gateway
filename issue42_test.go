@@ -199,6 +199,15 @@ func TestAutoDiscoveryAppliesExistingAbsoluteLoginMarker(t *testing.T) {
 
 func TestCredentialReloadDeduplicatesLogsWithoutDelayingRecovery(t *testing.T) {
 	isolateAdminFeatures(t)
+	accountMu.Lock()
+	previousFailures := reloadParseFailures
+	reloadParseFailures = nil
+	accountMu.Unlock()
+	t.Cleanup(func() {
+		accountMu.Lock()
+		reloadParseFailures = previousFailures
+		accountMu.Unlock()
+	})
 	cfg.AuthExplicit, cfg.AuthDir = false, ""
 	const path = "workbuddy-bad.json"
 	var audit bytes.Buffer

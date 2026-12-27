@@ -37,7 +37,7 @@ import (
 )
 
 const (
-	version = "1.14.49"
+	version = "1.14.50"
 
 	// 状态快照文件名：serve 后台周期写入，monitor 前台命令实时读取展示
 	statusSnapshotFile  = "workbuddy-status.json"
@@ -496,6 +496,8 @@ type Account struct {
 	fingerprint    string                        // 凭据文件变更指纹（mtime+size，凭据热加载用）
 	lock           sync.RWMutex                  // 凭据维护写锁；模型发送共享读锁，并发数由 concurrent 控制
 	refreshRound   uint64                        // 由 lock 保护，同一轮并发 401 共享续期结果
+
+	creditSinceQuota float64 // 额度查询后累计的实际消费，仅供调度估算
 	// 续期失败计数（仅内存，重启清零）：单次失败可能是上游抖动，连续失败才判定登录态失效。
 	RefreshFailCount int
 	LastRefreshError string
@@ -1291,6 +1293,7 @@ func reloadAccountsResult(trace string) (bool, error) {
 		existing.CooldownUntil = time.Time{}
 		existing.CooldownMsg = ""
 		existing.QuotaKnown = false
+		existing.creditSinceQuota = 0
 		existing.QuotaExhausted = false
 		existing.QuotaUnlimited = false
 		existing.ModelStates = nil
@@ -1411,12 +1414,23 @@ func usableForModelLocked(acc *Account, model string, now time.Time) (accountSel
 	return selectionProbeExhausted, true
 }
 
+// 调度余额不修改额度快照，未知余额最后使用。
+func schedulingBalanceLocked(acc *Account) float64 {
+	if acc.QuotaUnlimited {
+		return math.Inf(1)
+	}
+	if !acc.QuotaKnown {
+		return -1
+	}
+	return math.Max(0, acc.QuotaRemaining-acc.creditSinceQuota)
+}
+
 // nextAccountForModel 按「免费耗尽账号优先 → 有余额账号 → 零余额未知模型受控探测」选号。
 func nextAccountForModel(model string, attempted map[*Account]bool) (*Account, accountSelectionKind, error) {
-	// 站点优先级必须在加锁前计算：preferredFreeSites 会读取账号账本并自行获取 accountMu，
+	// 站点优先级必须在加锁前计算：schedulingSites 会读取账号账本并自行获取 accountMu，
 	// 若在持锁期间调用会自锁。语义：该模型「一个站点免费、另一个站点收费」时优先用免费站点，
-	// 直到该站点账号全部不可用；其余情况不搞优先，正常轮询。
-	preferred := preferredFreeSites(model)
+	// 直到该站点账号全部不可用；收费候选按调度余额选择。
+	preferred, paidSites := schedulingSites(model)
 
 	accountMu.Lock()
 	defer accountMu.Unlock()
@@ -1437,6 +1451,8 @@ func nextAccountForModel(model string, attempted map[*Account]bool) (*Account, a
 
 	pick := func(siteFilter func(string) bool) (*Account, accountSelectionKind, bool) {
 		for _, wanted := range []accountSelectionKind{selectionFreeExhausted, selectionNormal, selectionProbeExhausted} {
+			first, best := -1, -1
+			paid := false
 			for i := 0; i < len(accounts); i++ {
 				idx := (rrIndex + i) % len(accounts)
 				acc := accounts[idx]
@@ -1453,12 +1469,34 @@ func nextAccountForModel(model string, attempted map[*Account]bool) (*Account, a
 				if !ok || kind != wanted {
 					continue
 				}
-				if kind == selectionProbeExhausted {
-					modelStateLocked(acc, model).NextProbeAt = now.Add(modelProbeDelay)
+				if first < 0 {
+					first = idx
 				}
-				rrIndex = (idx + 1) % len(accounts)
-				return acc, kind, true
+				// 免费站点、免费耗尽账号与受控探测维持原轮询。
+				if siteFilter != nil || wanted != selectionNormal {
+					break
+				}
+				state := acc.ModelStates[normalizeModelName(model)]
+				if paidSites[accSiteLocked(acc)] || state != nil && state.CostClass == modelCostPaid {
+					paid = true
+				}
+				if best < 0 || schedulingBalanceLocked(acc) > schedulingBalanceLocked(accounts[best]) {
+					best = idx
+				}
 			}
+			if first < 0 {
+				continue
+			}
+			idx := first
+			if paid {
+				idx = best
+			}
+			acc := accounts[idx]
+			if wanted == selectionProbeExhausted {
+				modelStateLocked(acc, model).NextProbeAt = now.Add(modelProbeDelay)
+			}
+			rrIndex = (idx + 1) % len(accounts)
+			return acc, wanted, true
 		}
 		return nil, "", false
 	}
@@ -1841,13 +1879,14 @@ func doRefreshToken(sa *StoredAuth) error {
 	if sa == nil || sa.Auth.RefreshToken == "" {
 		return fmt.Errorf("无法刷新：缺少 RefreshToken")
 	}
-	if _, err := refreshTokenPayload(sa); err != nil {
+	_, observedExpiry, err := refreshTokenPayload(sa)
+	if err != nil {
 		return err
 	}
 	if err := saveAuth(sa); err != nil {
 		return fmt.Errorf("写回凭据失败: %w", err)
 	}
-	log.Printf("[Auth] Token 刷新成功！新过期时间: %s", time.Unix(sa.Auth.ExpiresAt, 0).Format("2006-01-02 15:04:05"))
+	log.Printf("[Auth] Token 刷新成功！新过期时间: %s", observedExpiryText(observedExpiry))
 	return nil
 }
 
@@ -1892,7 +1931,7 @@ func refreshAccountTokenLocked(acc *Account, reason, trace string) error {
 
 	log.Printf("[Auth] traceId=%s 账号 %s 开始刷新 Token，触发方式=%s，站点=%s，刷新前访问令牌过期时间=%s",
 		trace, path, reason, profileForEdition(refreshed.Edition).Label, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"))
-	status, err := refreshTokenPayload(&refreshed)
+	status, newExpiresAt, err := refreshTokenPayload(&refreshed)
 	if err != nil {
 		accountMu.Lock()
 		replaced := acc.Auth != original
@@ -1949,14 +1988,10 @@ func refreshAccountTokenLocked(acc *Account, reason, trace string) error {
 		acc.LastRefreshError = ""
 	}
 	accountMu.Unlock()
-	newExpiresAt := refreshed.Auth.ExpiresAt
-	if oldExpiresAt > 0 && newExpiresAt <= oldExpiresAt {
-		// 刷新成功但访问令牌期限没有顺延：该账号可能已接近上游的登录态上限。
-		log.Printf("[Auth] 账号 %s 刷新成功但访问令牌期限未顺延（%s -> %s），该账号可能已接近登录态上限，建议留意是否需要重新登录",
-			path, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"), time.Unix(newExpiresAt, 0).Format("2006-01-02 15:04:05"))
-	}
-	log.Printf("[Auth] traceId=%s 账号 %s Token 刷新成功，访问令牌过期时间由 %s 更新为 %s，触发方式=%s，凭据已安全写回",
-		trace, path, time.Unix(oldExpiresAt, 0).Format("2006-01-02 15:04:05"), time.Unix(newExpiresAt, 0).Format("2006-01-02 15:04:05"), reason)
+	log.Printf("[Auth] traceId=%s 账号 %s Token 刷新成功，访问令牌过期时间由 %s 更新为 %s，触发方式=%s，凭据已安全写回，访问期限=%s，刷新期限=%s",
+		trace, path, observedExpiryText(oldExpiresAt), observedExpiryText(newExpiresAt), reason,
+		expiryChange(oldTokens.AccessToken, oldExpiresAt, refreshed.Auth.AccessToken, newExpiresAt),
+		expiryChange(oldTokens.RefreshToken, oldTokens.RefreshExpiresAt, refreshed.Auth.RefreshToken, refreshed.Auth.RefreshExpiresAt))
 	writeStatusSnapshot()
 	return nil
 }
@@ -1973,7 +2008,8 @@ func recordRefreshFailure(acc *Account, summary string) int {
 // refreshTokenPayload 调用上游刷新接口并更新内存中的令牌字段（不落盘）。
 // 按凭据文件中的 edition 路由到对应站点（国内站/国际站）的刷新接口。
 // 返回上游 HTTP 状态码（成功或失败时均为实际状态；网络错误为 0）。
-func refreshTokenPayload(sa *StoredAuth) (int, error) {
+// 第二个返回值仅表示本次获得的访问期限，0 表示未知，旧调度时间仍保留。
+func refreshTokenPayload(sa *StoredAuth) (int, int64, error) {
 	registerCredentialSecrets(sa)
 	prof := profileForEdition(sa.Edition)
 	var body io.Reader
@@ -2013,25 +2049,32 @@ func refreshTokenPayload(sa *StoredAuth) (int, error) {
 
 	data, status, err := doJSON(cfg.HttpClient, http.MethodPost, prof.tokenRefreshURL(), headers, body)
 	if err != nil {
-		return status, fmt.Errorf("上游刷新拒绝 (HTTP %d): %w", status, err)
+		return status, 0, fmt.Errorf("上游刷新拒绝 (HTTP %d): %w", status, err)
 	}
 	var tok tokenData
 	if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
-		return status, fmt.Errorf("解析新 Token 失败: %w", err)
+		return status, 0, fmt.Errorf("解析新 Token 失败: %w", err)
 	}
 	registerSecrets(tok.AccessToken, tok.RefreshToken)
 
 	now := time.Now()
 	sa.Auth.AccessToken = tok.AccessToken
+	refreshRotated := tok.RefreshToken != "" && tok.RefreshToken != sa.Auth.RefreshToken
 	if tok.RefreshToken != "" {
 		sa.Auth.RefreshToken = tok.RefreshToken
 	}
 	if tok.Domain != "" {
 		sa.Auth.Domain = tok.Domain
 	}
-	// 接口未返回 expiresIn 时保留旧过期时间（preserveExpiry），避免刷新风暴。
+	// 缺少相对期限时，使用新令牌的 exp 辅助调度，不能据此代替上游鉴权。
+	var observedExpiry int64
 	if tok.ExpiresIn > 0 {
-		sa.Auth.ExpiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+		observedExpiry = now.Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	} else if exp, ok := jwtExpiry(tok.AccessToken); ok {
+		observedExpiry = exp.Unix()
+	}
+	if observedExpiry > 0 {
+		sa.Auth.ExpiresAt = observedExpiry
 	}
 	// 刷新令牌到期时间：优先用接口返回的 refreshExpiresIn；接口没给时，
 	// 从当前刷新令牌未验签的令牌声明读取，避免在界面上显示成未知。
@@ -2039,9 +2082,11 @@ func refreshTokenPayload(sa *StoredAuth) (int, error) {
 		sa.Auth.RefreshExpiresAt = now.Add(time.Duration(tok.RefreshExpiresIn) * time.Second).Unix()
 	} else if exp, ok := jwtExpiry(sa.Auth.RefreshToken); ok {
 		sa.Auth.RefreshExpiresAt = exp.Unix()
+	} else if refreshRotated {
+		sa.Auth.RefreshExpiresAt = 0
 	}
 	sa.Auth.LastRefreshTime = now.Unix()
-	return status, nil
+	return status, observedExpiry, nil
 }
 
 func parseQuotaCapacity(value string) (float64, error) {
@@ -2168,6 +2213,7 @@ func applyQuotaObservation(acc *Account, total, used, remaining float64, unlimit
 	acc.QuotaTotal = total
 	acc.QuotaUsed = used
 	acc.QuotaRemaining = remaining
+	acc.creditSinceQuota = 0
 	acc.QuotaUnlimited = unlimited
 	acc.IsPaidUser = paid
 	if planOK {
@@ -2320,6 +2366,9 @@ func observeModelCredit(r *http.Request, acc *Account, model string, usage map[s
 		state.QuotaBlocked = false
 	} else {
 		state.CostClass = modelCostPaid
+		if acc.QuotaKnown && !acc.QuotaUnlimited {
+			acc.creditSinceQuota += credit
+		}
 	}
 	state.ObservedAt = time.Now()
 	quotaExhausted := acc.QuotaExhausted

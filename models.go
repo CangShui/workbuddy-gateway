@@ -1197,23 +1197,25 @@ func siteKnownPaid(site, modelID string) bool {
 // preferredFreeSites 返回"应优先使用的免费站点"集合：
 // 仅当出现「一个站点免费、另一个站点收费」时启用优先；都免费或都收费则不搞优先。
 func preferredFreeSites(modelID string) map[string]bool {
-	var free, paid []string
+	free, _ := schedulingSites(modelID)
+	return free
+}
+
+// 在获取调度锁前读取目录与探测记录。
+func schedulingSites(modelID string) (map[string]bool, map[string]bool) {
+	free, paid := map[string]bool{}, map[string]bool{}
 	for _, site := range catalogSites {
 		if siteKnownFree(site, modelID) {
-			free = append(free, site)
+			free[site] = true
 		}
 		if siteKnownPaid(site, modelID) {
-			paid = append(paid, site)
+			paid[site] = true
 		}
 	}
 	if len(free) == 0 || len(paid) == 0 {
-		return nil
+		return nil, paid
 	}
-	out := make(map[string]bool, len(free))
-	for _, site := range free {
-		out[site] = true
-	}
-	return out
+	return free, paid
 }
 
 func modelSourceLabel(source string) string {

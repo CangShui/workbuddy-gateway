@@ -203,7 +203,7 @@ test("告警详情首次点击不被focus关闭，重复点击可关闭，不变
   handlers.pointermove({target: row, pointerType: "mouse", clientX: 30, clientY: 40});
   handlers.click({target: row});
   assert.equal(tip.hidden, false, "鼠标先悬浮再点击也不应关闭");
-  const data = {alerts: [{account: "synthetic.json", severity: "notice",
+  const data = {alerts: [{account: "synthetic.json", state: "paused", severity: "warning",
     label: "账号停用", message: '完整原因 "quotation" <tag>'}]};
   f.review.renderAccountAlerts(data);
   tip.hidden = false;
@@ -233,7 +233,7 @@ test("总览最上面是运行状态（健康度与告警），用量与性能�
 test("账号日志告警分级、脱敏文本转义、已恢复记录剔除和登录退出清理", () => {
   const f = fixture();
   const alerts = [
-    {account: "paused.json", state: "paused", severity: "notice", label: "账号停用", message: "主动停用", at: 1791980002, logFile: "gateway.log"},
+    {account: "paused.json", state: "paused", severity: "warning", label: "账号停用", message: "主动停用", at: 1791980002, logFile: "gateway.log"},
     {account: "dead<script>.json", state: "disabled", severity: "urgent", label: "账号失效", message: '<img src=x onerror="alert(1)">', at: 1791980001, logFile: "gateway.log"},
     {account: "expired.json", state: "expired", severity: "important", label: "账号过期", message: "请检查续期", at: 1791980000, logFile: "gateway-2026-10-14.log"}
   ];
@@ -246,9 +246,9 @@ test("账号日志告警分级、脱敏文本转义、已恢复记录剔除和�
   const html = f.element("accountAlerts").innerHTML;
   assert(!html.includes("expired.json"), "恢复后不能继续展示过期告警");
   assert(html.includes("alert-urgent") && html.includes("紧急"));
-  assert(html.includes("alert-notice") && html.includes("提示"));
+  assert(html.includes("alert-warning") && html.includes("注意"));
   assert(html.includes("&lt;script&gt;") && !html.includes("<img"));
-  assert(html.indexOf("paused.json") < html.indexOf("dead&lt;script&gt;.json"), "较新的提示告警必须在较旧紧急告警之前，前端不得重新按等级排序");
+  assert(html.indexOf("paused.json") < html.indexOf("dead&lt;script&gt;.json"), "较新的注意告警必须在较旧紧急告警之前，前端不得重新按等级排序");
   assert.equal(f.element("accountAlertsInfo").textContent, "", "来源说明文案已移除");
   f.review.renderAccountAlerts({alerts: [], missingLogCount: 1, scanTruncated: true});
   assert.match(f.element("accountAlerts").innerHTML, /暂未找到对应日志/);
@@ -262,10 +262,10 @@ test("账号日志告警分级、脱敏文本转义、已恢复记录剔除和�
 test("告警行只保留紧凑标题，完整内容写入悬浮数据且使用告警详情标签", () => {
   const f = fixture();
   f.review.state.lastStatus = {accounts: [{path: "paused.json", state: "active", schedulingEnabled: false}]};
-  f.review.renderAccountAlerts({alerts: [{account: "paused.json", state: "paused", severity: "notice",
+  f.review.renderAccountAlerts({alerts: [{account: "paused.json", state: "paused", severity: "warning",
     label: "账号停用", message: "该账号被全局调度规则停用；这不是授权失效，可在账号池恢复。", at: 1791980005}]});
   const html = f.element("accountAlerts").innerHTML;
-  assert.match(html, /account-alert alert-notice/);
+  assert.match(html, /account-alert alert-warning/);
   assert.match(html, /data-alert-detail="[^"]*该账号被全局调度规则停用/);
   assert(!/<p>该账号被全局调度规则停用/.test(html), "告警正文不应常驻占高");
   const page = fs.readFileSync(path.join(projectRoot, "web/index.html"), "utf8");
@@ -306,7 +306,7 @@ test("新状态快照恢复后立即剔除旧告警，无需等待再次扫描�
       message: "等待恢复", at: 1791980005, logFile: "gateway.log"},
     {account: "paused.json", state: "paid_exhausted", severity: "important", label: "积分用尽",
       message: "等待额度", at: 1791980004, logFile: "gateway.log"},
-    {account: "paused.json", state: "paused", severity: "notice", label: "账号停用",
+    {account: "paused.json", state: "paused", severity: "warning", label: "账号停用",
       message: "主动停用", at: 1791980003, logFile: "gateway.log"}
   ]};
   f.review.state.lastStatus = {accounts: [
@@ -342,17 +342,34 @@ test("已知零值显示0，未知额度仍显示横线", () => {
   const f = fixture();
   f.review.renderAccounts([{path: "fixture.json", state: "active", quotaKnown: true}]);
   let row = cells(f.element("accountsTable").innerHTML);
-  for (const i of [7, 8, 9, 12, 14]) assert.equal(row[i], "0");
+  for (const i of [7, 8, 9, 12]) assert.equal(row[i], "0");
   assert.match(row[11], /待签|未签/, "签到列不应再显示免费模型数量");
-  assert.equal(row.length, 16, "账号表应为 16 列（已去掉刷新令牌到期）");
+  assert.equal(row.length, 14, "账号表应为 14 列（已移除续期信息列）");
   const accountsPage = fs.readFileSync(path.join(projectRoot, "web/index.html"), "utf8");
   assert(!accountsPage.includes("刷新令牌到期"), "表头不应保留已删除的列");
+  assert(!accountsPage.includes("上次续期"), "表头不应保留上次续期列");
+  assert(!accountsPage.includes("续期失败"), "表头不应保留续期失败列");
+  assert.equal(accountsPage.split('id="accountsTable"')[1].split("</thead>")[0].match(/<th>/g).length, 14);
+  f.review.renderAccounts([]);
+  assert.match(f.element("accountsTable").innerHTML, /colspan="14"/);
   f.review.renderAccounts([{path: "fixture.json", state: "active", quotaKnown: false}]);
   row = cells(f.element("accountsTable").innerHTML);
   for (const i of [7, 8, 9]) assert.equal(row[i], "-");
   f.review.renderModels({models: [{id: "fixture-model"}]});
   assert.equal(cells(f.element("modelsTable").innerHTML)[4], "0");
   audit("零值展示通过", {unknown_quota_preserved: true});
+});
+
+test("账号池和统计积分最多显示两位小数，原始值不变", () => {
+  const f = fixture();
+  const account = {path:"fixture.json", state:"active", quotaKnown:true,
+    quotaTotal:2100, quotaUsed:1071.5899998999998, quotaRemaining:1028.4100001000002};
+  f.review.renderAccounts([account]);
+  assert.deepEqual(cells(f.element("accountsTable").innerHTML).slice(7,10), ["2100","1071.59","1028.41"]);
+  assert.equal(account.quotaUsed,1071.5899998999998);
+  assert.equal(f.review.statsCredit(949.30999974),"949.31");
+  assert.equal(f.review.statsCredit(1250.69000026),"1,250.69");
+  assert.equal(f.review.statsCredit(0.001),"0");
 });
 
 test("企业不限量显示不限，已用保留小数；未知和有限额度不混淆", () => {
@@ -1068,7 +1085,7 @@ test("倍率来源独立于普通日志，展示冲突、目录刷新和有效�
       updatedAt: 1793860000, checkedAt: 1793859000, changedAt: 1793850000,
       explain: "有效实测已扣费；目录仍标免费，存在冲突", unknown: true, conflict: true,
       catalog: {model: "deepseek-v4.1-flash-sg", credits: "x0.00"},
-      observation: {updatedAt: 1793860000, class: "paid", credit: 1.25},
+      observation: {updatedAt: 1793860000, class: "paid", credit: 1.2499999},
       records: [],
     }},
   }, "intl", "deepseek-v4.1-flash-sg");
@@ -1200,7 +1217,7 @@ function animationClock(f, cancellable = true) {
 
 function statsPayload(over = {}) {
   return Object.assign({
-    period: "day", account: "", timezone: "Asia/Shanghai", ttftMetric: "first_token_v2", start: "2026-09-15", end: "2026-10-14",
+    period: "day", account: "", timezone: "Asia/Shanghai", balance: {credits: 88.5, known: 2, unlimited: 0, total: 2}, ttftMetric: "first_token_v2", start: "2026-09-15", end: "2026-10-14",
     startedAt: 1760000000000, accounts: [{id: "acc-a", file: "workbuddy-a.json", edition: "cn"}],
     summary: {requests: 2, success: 1, failed: 1, tokens: 300, inputTokens: 200, outputTokens: 100,
       cachedTokens: 50, tokenSamples: 1, credits: 1.25, creditSamples: 1, ttftSamples: 1,
@@ -1298,6 +1315,18 @@ test("TTFT新旧口径隔离：旧快照不伪装成首Token，明确显示排�
   audit("首Token新旧样本隔离通过",{legacy_samples_excluded:true});
 });
 
+test("总剩余积分位于两张消耗卡之间，余额独立刷新并区分零、未知和不限", () => {
+  const f = fixture();
+  function show(credits, known, unlimited) {
+    f.review.renderStats(statsPayload({dataRevision: 5, balance: {credits, known, unlimited, total: 2}}));
+    return f.element("usageSummary").innerHTML;
+  }
+  assert.match(show(88.5, 2, 0), /总消耗 Token.*总剩余积分<\/div><div class="usage-value">88\.5<.*总消耗积分/);
+  assert.match(show(0, 1, 0), /总剩余积分<\/div><div class="usage-value">0<.*1\/2/);
+  assert.match(show(0, 0, 0), /总剩余积分<\/div><div class="usage-value">—</);
+  assert.match(show(12.5, 1, 1), /总剩余积分<\/div><div class="usage-value">不限<.*有限余额 12\.5/);
+});
+
 test("统计摘要区分未知与零值，落盘徽标已移除但仍提示内存异常", () => {
   const f = fixture();
   f.review.renderStats(statsPayload());
@@ -1381,6 +1410,23 @@ test("模型用量排名按服务端顺序渲染，并跟随账号选择", () =>
   f.review.renderStats(statsPayload({models: []}));
   assert.match(f.element("statsTable").querySelector("tbody").innerHTML, /没有模型调用记录/);
   audit("模型用量排名渲染通过", {server_order_kept: true, no_time_column: true, empty_state: true});
+});
+
+test("统计范围在用量版本不变时更新已删除标签，保留历史选中项", () => {
+  const f = fixture();
+  const item = {id:"8ab5ef-history", file:"workbuddy1.json", edition:"cn"};
+  const render = deleted => f.review.renderStats(statsPayload({
+    account:item.id, dataRevision:42, accounts:[{...item, deleted}]
+  }));
+  const select = f.element("statsAccount");
+  render(false);
+  assert.match(select.innerHTML, /workbuddy1.json/);
+  render(true);
+  assert.doesNotMatch(select.innerHTML, /workbuddy1.json/);
+  assert.match(select.innerHTML, /已删除 · 国内 · 8ab5ef/);
+  assert.equal(select.value, item.id);
+  render(false);
+  assert.match(select.innerHTML, /workbuddy1.json/);
 });
 
 test("统计范围凭据只显示文件名，保留各统计档案的 ID", () => {
@@ -1890,6 +1936,36 @@ test("柱形与折线对齐：柱组中心落在同桶折线点的时间位置",
   audit("柱线对齐通过", {bars_centered_on_points: true});
 });
 
+test("连续添加账号沿用站点和新凭据名，保留扫码时的手动修改", async () => {
+  const submitted = [];
+  let done = false;
+  const f = fixture(async (url, options) => {
+    if (url === "/admin/api/account-add" && options.method === "POST") {
+      submitted.push(JSON.parse(options.body));
+      return response(200, {id: "login-" + submitted.length, status: "pending"});
+    }
+    if (url.startsWith("/admin/api/account-add?id=")) {
+      return response(200, done ? {status: "done", savedAs: submitted.at(-1).file,
+        defaultFile: "workbuddy" + (submitted.length + 1) + ".json"} : {status: "pending"});
+    }
+    return response(200, {});
+  });
+  f.review.state.apiKey = "synthetic-admin";
+  f.review.state.activeTab = "accounts";
+  f.element("addSite").value = "intl";
+  f.element("addFile").value = "workbuddy1.json";
+  for (let n = 1; n <= 2; n++) {
+    done = false;
+    await f.review.startAddAccount();
+    assert.deepEqual(submitted.at(-1), {site: "intl", file: "workbuddy" + n + ".json"});
+    if (n === 2) f.element("addFile").value = "workbuddy-custom.json";
+    done = true;
+    await f.review.pollAddAccount(true);
+    assert.equal(f.element("addStart").disabled, false);
+  }
+  assert.equal(f.element("addFile").value, "workbuddy-custom.json");
+});
+
 test("账号池：添加账号表单复用登录流程，每行可删除凭据", async () => {
   const calls = [];
   const deleteBodies = [];
@@ -1903,7 +1979,7 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
         authUrl: "https://example.test/auth?state=x", qrPng: "data:image/png;base64,AAAA"});
     }
     if (url.indexOf("/admin/api/account-add?id=") === 0) {
-      return response(200, {id: "login-abc", status: "done", savedAs: "workbuddy4.json"});
+      return response(200, {id: "login-abc", status: "done", savedAs: "workbuddy4.json", defaultFile: "workbuddy5.json"});
     }
     if (url === "/admin/api/account-cancel") return response(200, {cancelled: true});
     if (url === "/admin/api/account-delete") {
@@ -1932,6 +2008,9 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
   await f.review.pollAddAccount(true);
   assert.equal(f.review.state.addAccountId, "", "完成后必须清空会话，避免继续轮询");
   assert.match(f.element("addAccountStatus").textContent, /workbuddy4\.json/);
+  assert.equal(f.element("addFile").value, "workbuddy5.json", "登录成功后必须自动切换到下一个可用凭据名");
+  assert.equal(f.element("addAccountLink").textContent, "", "登录成功后应清除旧链接");
+  assert(f.element("addAccountResult").classList.contains("hidden"), "登录成功后应隐藏上一轮二维码");
   assert(calls.some(c => c.indexOf("GET /admin/api/status") === 0), "登录成功后应刷新账号池");
 
   let asked = "";
@@ -2065,7 +2144,7 @@ test("告警条目排成一行且不再有日志跳转；统计范围可按站�
   assert(!alertHtml.includes("account-alert-source"), "日志来源整块必须删除");
   assert(!alertHtml.includes("data-log-file"), "日志跳转入口必须删除");
   assert(!alertHtml.includes("linklike"), "跳转按钮样式必须删除");
-  assert(/class="account-alert-head">[\s\S]*account-alert-file[\s\S]*<time>/.test(alertHtml),
+  assert(/class="account-alert-head">[\s\S]*account-alert-file[\s\S]*<time[^>]*>/.test(alertHtml),
     "状态、类别、凭据与时间必须排在同一行");
 
   f.review.renderStats(statsPayload());
@@ -2139,4 +2218,29 @@ test("主动续期结果明确标记为重启前，启动补跑独立显示", ()
   const html = f.element("tasksTable").querySelector("tbody").innerHTML;
   assert.match(html, /重启前[\s\S]*部分失败[\s\S]*启动续期补跑[\s\S]*跳过/);
   assert.match(f.element("tasksInfo").textContent, /缺失记录不代表未执行/);
+});
+
+test("首页单模型冷却告警为最低级提示，显示模型与北京时间冷却截止时间并在恢复后消失", () => {
+  const nowSec = Date.UTC(2026, 11, 25, 12, 0, 0) / 1000;
+  const f = fixture(undefined, undefined, nowSec * 1000); // 2026-12-25 12:00:00 UTC
+  const until = nowSec + 3600; // 2026-12-25 21:00:00 UTC+8
+    f.review.state.lastStatus = {accounts: [{path: "a.json", state: "active",
+      modelStates: {"model-x": {cooldownUntil: until}}}]};
+    f.review.renderAccountAlerts({alerts: [{account: "a.json", state: "model_cooldown:model-x",
+      severity: "notice", label: "模型冷却", cooldownUntil: until, at: nowSec,
+      message: "模型 model-x 触发单模型频率限制，冷却至 2026-12-25 21:00:00（北京时间 UTC+8）。"}]});
+    const html = f.element("accountAlerts").innerHTML;
+    assert.match(html, /alert-notice/);
+    assert.match(html, />提示</);
+    assert.match(html, /模型冷却 · model-x/);
+    assert.match(html, /冷却至 .*21:00:00/);
+    assert.match(html, /UTC\+8/);
+    assert.match(html, /20:00:00/);
+    assert.doesNotMatch(html, /12:00:00/);
+
+    // 冷却到期后即使旧告警仍在缓存中也立即隐藏。
+    f.review.state.lastStatus.accounts[0].modelStates["model-x"].cooldownUntil = nowSec;
+    f.review.renderAccountAlerts({alerts: [{account: "a.json", state: "model_cooldown:model-x",
+      severity: "notice", label: "模型冷却", cooldownUntil: until, at: nowSec}]});
+    assert.doesNotMatch(f.element("accountAlerts").innerHTML, /模型冷却/);
 });

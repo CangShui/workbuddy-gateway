@@ -130,8 +130,35 @@ func jwtExpiry(token string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// refreshTokenExpiry 返回刷新令牌到期时间：优先用续期时记录的字段，
-// 其次从未验签的令牌声明读取，都拿不到则未知。
+func observedExpiryText(seconds int64) string {
+	if seconds <= 0 {
+		return "未知"
+	}
+	return time.Unix(seconds, 0).Format("2006-01-02 15:04:05")
+}
+
+// 到期声明仅用于比较，避免把响应耗时造成的秒级波动算作续期。
+func expiryChange(oldToken string, before int64, newToken string, after int64) string {
+	if exp, ok := jwtExpiry(oldToken); ok {
+		before = exp.Unix()
+	}
+	if exp, ok := jwtExpiry(newToken); ok {
+		after = exp.Unix()
+	}
+	if before <= 0 || after <= 0 {
+		return "未知"
+	}
+	delta := after - before
+	if delta > 5 {
+		return fmt.Sprintf("延长%d秒", delta)
+	}
+	if delta < -5 {
+		return fmt.Sprintf("缩短%d秒", -delta)
+	}
+	return "基本不变"
+}
+
+// refreshTokenExpiry 优先使用已记录期限，其次读取未验签的令牌声明。
 func refreshTokenExpiry(tokens StoredTokens) (time.Time, string, bool) {
 	if tokens.RefreshExpiresAt > 0 {
 		return time.Unix(tokens.RefreshExpiresAt, 0), "续期接口返回", true
@@ -362,7 +389,7 @@ func runKeepaliveOnce(trigger string, onlyOverdue bool) {
 		refreshed++
 	}
 
-	log.Printf("[续期保活] 阶段=执行完成 触发方式=%s 成功=%d 失败=%d 跳过=%d 判定失效=%d 业务影响=成功的账号登录态已顺延，失败的账号保留原凭据等待下次重试",
+	log.Printf("[续期保活] 阶段=执行完成 触发方式=%s 成功=%d 失败=%d 跳过=%d 判定失效=%d 说明=成功统计刷新操作，期限变化见各账号刷新记录",
 		trigger, refreshed, failed, skipped, disabled)
 	status := "success"
 	if failed > 0 && refreshed == 0 {
