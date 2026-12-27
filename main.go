@@ -37,7 +37,7 @@ import (
 )
 
 const (
-	version = "1.14.50"
+	version = "1.14.51"
 
 	// 状态快照文件名：serve 后台周期写入，monitor 前台命令实时读取展示
 	statusSnapshotFile  = "workbuddy-status.json"
@@ -367,6 +367,12 @@ func (p *upstreamProfile) enterpriseUsageURL() string {
 
 func (p *upstreamProfile) dailyCheckinURL() string {
 	return p.Origin + "/v2/billing/meter/daily-checkin"
+}
+
+// checkinActivityStatusURL 是国际站签到活动状态查询地址（国内站单步领取，不使用该探测）。
+// 上游约定该探测路径没有 /v2 前缀，领取路径仍为 /v2/billing/meter/daily-checkin。
+func (p *upstreamProfile) checkinActivityStatusURL() string {
+	return p.Origin + "/billing/meter/checkin-activity-status"
 }
 
 // -----------------------------------------------------------------------------

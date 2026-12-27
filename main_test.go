@@ -556,27 +556,35 @@ func TestNextDailyCheckinUTC8(t *testing.T) {
 	}
 }
 
-func TestCheckinAccountCNAndSkipIntl(t *testing.T) {
-	var calls int
+func TestCheckinAccountPersonalCNAndIntl(t *testing.T) {
+	var calls []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.URL.Path != "/v2/billing/meter/daily-checkin" {
-			t.Errorf("unexpected path %s", r.URL.Path)
+		calls = append(calls, r.URL.Path)
+		if r.Method != http.MethodPost {
+			t.Errorf("unexpected method %s", r.Method)
 		}
-		if r.Header.Get("Authorization") != "Bearer test-access" || r.Header.Get("X-User-Id") != "user-1" {
+		if r.Header.Get("Authorization") != "Bearer test-access" || r.Header.Get("X-User-Id") == "" {
 			t.Errorf("missing checkin auth headers")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{}}`))
+		switch r.URL.Path {
+		case "/v2/billing/meter/daily-checkin":
+			_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{}}`))
+		case "/billing/meter/checkin-activity-status":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	defer server.Close()
 
-	oldOrigin := profileCN.Origin
+	oldOrigin, oldIntlOrigin := profileCN.Origin, profileINTL.Origin
 	oldClient := cfg.HttpClient
-	profileCN.Origin = server.URL
+	profileCN.Origin, profileINTL.Origin = server.URL, server.URL
 	cfg.HttpClient = server.Client()
 	defer func() {
-		profileCN.Origin = oldOrigin
+		profileCN.Origin, profileINTL.Origin = oldOrigin, oldIntlOrigin
 		cfg.HttpClient = oldClient
 	}()
 
@@ -586,17 +594,19 @@ func TestCheckinAccountCNAndSkipIntl(t *testing.T) {
 		Account: StoredAccount{UID: "user-1"},
 	}}
 	result, err := checkinAccount(context.Background(), cn)
-	if err != nil || result != "ok" || calls != 1 {
-		t.Fatalf("cn checkin result=%q calls=%d err=%v", result, calls, err)
+	if err != nil || result != "ok" || len(calls) != 1 || calls[0] != "/v2/billing/meter/daily-checkin" {
+		t.Fatalf("cn checkin result=%q calls=%v err=%v", result, calls, err)
 	}
 
 	intl := &Account{Path: "intl.json", Auth: &StoredAuth{
 		Edition: "intl",
-		Auth:    StoredTokens{AccessToken: "test-access"},
+		Auth:    StoredTokens{AccessToken: "test-access", Domain: "www.workbuddy.ai"},
+		Account: StoredAccount{UID: "intl-user-1"},
 	}}
 	result, err = checkinAccount(context.Background(), intl)
-	if err != nil || result != "global_skipped" || calls != 1 {
-		t.Fatalf("intl should be skipped: result=%q calls=%d err=%v", result, calls, err)
+	if err != nil || result != "ok" || len(calls) != 3 ||
+		calls[1] != "/billing/meter/checkin-activity-status" || calls[2] != "/v2/billing/meter/daily-checkin" {
+		t.Fatalf("intl checkin result=%q calls=%v err=%v", result, calls, err)
 	}
 
 	enterprise := &Account{Path: "enterprise.json", Auth: &StoredAuth{
@@ -605,8 +615,17 @@ func TestCheckinAccountCNAndSkipIntl(t *testing.T) {
 		Account: StoredAccount{UID: "user-1", EnterpriseID: "ent-1"},
 	}}
 	result, err = checkinAccount(context.Background(), enterprise)
-	if err != nil || result != "enterprise_skipped" || calls != 1 {
-		t.Fatalf("enterprise checkin must not call personal endpoint: result=%q calls=%d err=%v", result, calls, err)
+	if err != nil || result != "enterprise_skipped" || len(calls) != 3 {
+		t.Fatalf("enterprise checkin must not call personal endpoint: result=%q calls=%v err=%v", result, calls, err)
+	}
+	intlEnterprise := &Account{Path: "intl-enterprise.json", Auth: &StoredAuth{
+		Edition: "intl",
+		Auth:    StoredTokens{AccessToken: "test-access"},
+		Account: StoredAccount{UID: "intl-ent-user", EnterpriseID: "ent-1"},
+	}}
+	result, err = checkinAccount(context.Background(), intlEnterprise)
+	if err != nil || result != "enterprise_skipped" || len(calls) != 3 {
+		t.Fatalf("intl enterprise checkin must not call personal endpoint: result=%q calls=%v err=%v", result, calls, err)
 	}
 }
 

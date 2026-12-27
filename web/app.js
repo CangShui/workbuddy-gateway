@@ -1584,8 +1584,8 @@
     var c = a.checkin || {}, now = Date.now();
     var today = new Date(now + 8 * 3600000).toISOString().slice(0, 10);
     var status = c.status || "pending", message = c.message || "";
-    if (a.edition === "intl" || status === "unsupported") {
-      return '<span class="badge" title="国际站或企业账号不参与个人签到">—</span>';
+    if (status === "unsupported") {
+      return '<span class="badge" title="' + esc(message || "企业账号不参与个人签到") + '">—</span>';
     }
     if (c.date !== today) {
       var hour = new Date(now + 8 * 3600000).getUTCHours();

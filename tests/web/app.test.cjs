@@ -401,9 +401,17 @@ test("账号池签到列展示北京时间当天状态，移除免费模型列�
     assert(row[11].includes("&lt;img") && !row[11].includes("<img"));
     assert(row[11].includes("北京时间 2026-10-25"));
   }
-  f.review.renderAccounts([{...account, edition: "intl", checkin: {date: "2026-10-25", status: "pending"}}]);
-  assert.match(cells(f.element("accountsTable").innerHTML)[11], />—</);
-  f.review.renderAccounts([{...account, checkin: {date: "2026-10-25", status: "unsupported"}}]);
+  f.review.renderAccounts([{...account, edition: "intl", checkin: {date: "2026-10-25", status: "pending",
+    message: "等待北京时间今天的随机计划", nextAt: Date.parse("2026-10-25T08:45:00+08:00") / 1000}}]);
+  const intlPending = cells(f.element("accountsTable").innerHTML)[11];
+  assert.match(intlPending, /待签/);
+  assert(!intlPending.includes("—"), "国际站个人账号应展示自己的签到状态");
+  assert(intlPending.includes("北京时间 2026-10-25"), "国际站签到日期必须按北京时间显示");
+  assert(intlPending.includes("08:45:00"), "国际站签到计划时间必须按北京时间显示");
+  f.review.renderAccounts([{...account, edition: "intl", checkin: {date: "2026-10-25", status: "success"}}]);
+  assert.match(cells(f.element("accountsTable").innerHTML)[11], /已签/);
+  f.review.renderAccounts([{...account, edition: "intl", checkin: {date: "2026-10-25", status: "unsupported",
+    message: "企业账号不参与个人签到"}}]);
   assert.match(cells(f.element("accountsTable").innerHTML)[11], />—</);
   const html = fs.readFileSync(path.join(projectRoot, "web/index.html"), "utf8");
   assert(html.includes("<th>签到</th>") && !html.includes("<th>免费模型</th>"));

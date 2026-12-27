@@ -100,12 +100,15 @@ func randomCheckinOffset(window time.Duration) (time.Duration, error) {
 	return time.Duration(n.Int64()) * time.Second, nil
 }
 
+// checkinWindows 是国内外个人账号共用的签到时间窗口：始终按北京时间 UTC+8 计算，
+// 不读取服务器本地时区，也不按账号所属站点切换时区。
 func checkinWindows(now time.Time) (time.Time, time.Time, time.Time) {
 	n := now.In(checkinZone)
 	start := time.Date(n.Year(), n.Month(), n.Day(), 8, 0, 0, 0, checkinZone)
 	return start, start.Add(90 * time.Minute), start.Add(2 * time.Hour)
 }
 
+// checkinDay 统一返回北京时间的自然日；国内站与国际站账号共用同一口径。
 func checkinDay(now time.Time) string { return now.In(checkinZone).Format("2006-01-02") }
 
 // Caller holds accountMu. Stable across credential refresh/rename when UID exists.
@@ -123,7 +126,9 @@ func checkinTargetLocked(acc *Account) checkinTarget {
 		identity = "file:" + filepath.Clean(absolute)
 	}
 	digest := sha256.Sum256([]byte(acc.Profile().Key + ":" + identity))
-	supported := acc.Profile().Key == profileCN.Key && strings.TrimSpace(enterprise) == ""
+	// 个人账号均可参与每日签到：国内站单步领取，国际站先探测活动状态再按需领取。
+	// 企业账号的额度与任务规则不同，继续不参与个人签到。
+	supported := (acc.Profile().Key == profileCN.Key || acc.Profile().Key == profileINTL.Key) && strings.TrimSpace(enterprise) == ""
 	return checkinTarget{key: hex.EncodeToString(digest[:]), account: acc, supported: supported,
 		eligible: supported && !acc.Disabled && acc.Auth != nil && acc.Auth.Auth.AccessToken != ""}
 }
@@ -502,7 +507,10 @@ func (s *dailyCheckinScheduler) runJob(ctx context.Context, job checkinJob) {
 		// collapse the one-minute gap between actual requests.
 		s.doc.LastStartupAt = max(s.doc.LastStartupAt, now.UnixMilli())
 	}
-	if err == nil && (result == "ok" || result == "already") {
+	if err == nil && result == "inactive" {
+		// 国际站活动未开放时没有发送领取请求，记为未签而不是失败，也不进入失败重试。
+		p.Status, p.Message, status = "missed", "签到活动未开启，今日未领取", "skipped"
+	} else if err == nil && (result == "ok" || result == "already") {
 		p.Status, p.Message, status = "success", "北京时间今天已签到", "success"
 	} else {
 		p.Status, p.Message = "failed", safeCheckinFailure(err)
@@ -569,7 +577,7 @@ func (s *dailyCheckinScheduler) run(ctx context.Context) {
 func (s *dailyCheckinScheduler) view(target checkinTarget, now time.Time) checkinStatusSnapshot {
 	out := checkinStatusSnapshot{Date: checkinDay(now), Status: "pending"}
 	if !target.supported {
-		out.Status, out.Message = "unsupported", "国际站或企业账号不参与个人签到"
+		out.Status, out.Message = "unsupported", "企业账号不参与个人签到"
 		return out
 	}
 	s.mu.Lock()
@@ -616,7 +624,7 @@ func (s *dailyCheckinScheduler) view(target checkinTarget, now time.Time) checki
 }
 
 func checkinDisplay(view checkinStatusSnapshot, edition string, now time.Time) string {
-	if profileForEdition(edition).Key != profileCN.Key || view.Status == "unsupported" {
+	if view.Status == "unsupported" {
 		return "—"
 	}
 	if view.Date != checkinDay(now) {
@@ -650,6 +658,14 @@ func safeCheckinFailure(err error) string {
 	var known checkinRequestError
 	if errors.As(err, &known) {
 		return known.Error()
+	}
+	var protocol checkinProtocolError
+	if errors.As(err, &protocol) {
+		return protocol.Error()
+	}
+	var pending checkinPendingError
+	if errors.As(err, &pending) {
+		return pending.Error()
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "签到请求超时或已超过执行窗口"
@@ -685,13 +701,14 @@ func checkinAccountWithTrace(ctx context.Context, acc *Account, trace string) (s
 	}
 	if !target.eligible {
 		result := "skipped"
-		if prof.Key != profileCN.Key {
-			result = "global_skipped"
-		} else if auth.Account.EnterpriseID != "" {
+		if auth.Account.EnterpriseID != "" {
 			result = "enterprise_skipped"
 		}
 		log.Printf("[每日签到] traceId=%s 阶段=资格检查 结果=跳过 类型=%s 说明=未发送上游，不改变调度状态", trace, result)
 		return result, nil
+	}
+	if prof.Key == profileINTL.Key {
+		return checkinIntlAccountWithTrace(ctx, &prof, &auth, target.key, trace)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, prof.dailyCheckinURL(), strings.NewReader("{}"))
 	if err != nil {
