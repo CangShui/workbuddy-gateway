@@ -258,7 +258,7 @@ td.empty, .empty { color: var(--text-muted); text-align: center; padding: 20px; 
 
 .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; background: var(--surface-muted); border: 1px solid var(--border); }
 .badge.ok { color: var(--ok); border-color: var(--ok); }
-.badge.checkin-action { color: var(--brand); border-color: currentColor; min-height: 26px; }
+.badge.checkin-action { min-height: 26px; }
 .badge.checkin-action:hover:not(:disabled) { text-decoration: underline; }
 .badge.warn { color: var(--warn); border-color: var(--warn); }
 .badge.danger { color: var(--danger); border-color: var(--danger); }

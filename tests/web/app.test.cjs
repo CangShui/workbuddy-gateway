@@ -431,7 +431,7 @@ test("手动签到仅允许当天未签，连点只提交一次，已签为静�
     f.review.renderAccounts([{path: "a.json", state: "active", checkin: {date, status, manualId: id}}]);
     return cells(f.element("accountsTable").innerHTML)[11];
   };
-  assert.match(render("missed"), /<button .*data-account-checkin=.*>未签<\/button>/);
+  assert.match(render("missed"), /<button .*class="badge warn checkin-action" .*data-account-checkin=.*>未签<\/button>/);
   const button = {getAttribute: () => id};
   const click = () => f.review.accountRowActions({target: {closest: sel => sel === "[data-account-checkin]" ? button : null}});
   const pending = click();
@@ -439,7 +439,7 @@ test("手动签到仅允许当天未签，连点只提交一次，已签为静�
   assert.match(render("missed"), /disabled>签到中/);
   await pending;
   assert.deepEqual(calls, [["POST", id]]);
-  assert.match(render("success"), /<span .*已签<\/span>/);
+  assert.match(render("success"), /<span class="badge ok" .*已签<\/span>/);
   assert.doesNotMatch(render("missed", "2026-10-24"), /<button/);
 });
 
