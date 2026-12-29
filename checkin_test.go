@@ -200,6 +200,51 @@ func TestCheckinRestartDoesNotReplayFailuresOrInterruptedRequests(t *testing.T) 
 	}
 }
 
+func TestCheckinManual(t *testing.T) {
+	s, now, target := checkinFixture(t)
+	targets := []checkinTarget{target}
+	s.planAndClaim(*now, targets, true)
+	if s.view(target, *now).ManualID != "" {
+		t.Fatal("pending account exposed button")
+	}
+	*now = checkinAt(16, 0)
+	s.planAndClaim(*now, targets, false)
+	id := s.view(target, *now).ManualID
+	if len(id) != 64 {
+		t.Fatal("missing manual action")
+	}
+	disabled := target
+	disabled.eligible = false
+	if _, _, err := s.claimManual(id, []checkinTarget{disabled}); err == nil {
+		t.Fatal("disabled account accepted")
+	}
+	*now = now.AddDate(0, 0, 1)
+	if _, _, err := s.claimManual(id, targets); err == nil {
+		t.Fatal("stale day accepted")
+	}
+	*now = checkinAt(16, 0)
+	mux := http.NewServeMux()
+	registerWebUIRoutes(mux)
+	post := func() *httptest.ResponseRecorder {
+		return adminRequest(mux, "POST", "/admin/api/account-checkin", "", fmt.Sprintf(`{"id":%q}`, id))
+	}
+	calls := 0
+	s.perform = func(context.Context, *Account, string) (string, error) {
+		calls++
+		if calls > 1 || post().Code != 409 || len(s.planAndClaim(*now, targets, false)) != 0 {
+			t.Fatal("duplicate claim while running")
+		}
+		return "already", nil
+	}
+	if w := post(); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"success"`) {
+		t.Fatalf("manual result %d %s", w.Code, w.Body.String())
+	}
+	restored := newDailyCheckinScheduler(s.file).view(target, *now)
+	if post().Code != 409 || calls != 1 || restored.Status != "success" || restored.ManualID != "" {
+		t.Fatal("signed account must stay read-only")
+	}
+}
+
 func TestCheckinNewAccountsImmediate(t *testing.T) {
 	for _, at := range []time.Time{checkinAt(0, 1), checkinAt(8, 50), checkinAt(9, 59), checkinAt(23, 59)} {
 		t.Run(at.Format("1504"), func(t *testing.T) {

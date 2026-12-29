@@ -418,6 +418,31 @@ test("账号池签到列展示北京时间当天状态，移除免费模型列�
   audit("账号池签到列通过", {beijing_day: true, statuses: 6, private_errors_escaped: true, free_model_column_removed: true});
 });
 
+test("手动签到仅允许当天未签，连点只提交一次，已签为静态标签", async () => {
+  const calls = [], id = "a".repeat(64);
+  const f = fixture(async (url, options) => {
+    if (url === "/admin/api/account-checkin") {
+      calls.push([options.method, JSON.parse(options.body).id]);
+      return response(200, {status: "success"});
+    }
+    return response(200, {});
+  }, new Map(), Date.parse("2026-10-25T16:00:00+08:00"));
+  const render = (status, date = "2026-10-25") => {
+    f.review.renderAccounts([{path: "a.json", state: "active", checkin: {date, status, manualId: id}}]);
+    return cells(f.element("accountsTable").innerHTML)[11];
+  };
+  assert.match(render("missed"), /<button .*data-account-checkin=.*>未签<\/button>/);
+  const button = {getAttribute: () => id};
+  const click = () => f.review.accountRowActions({target: {closest: sel => sel === "[data-account-checkin]" ? button : null}});
+  const pending = click();
+  click();
+  assert.match(render("missed"), /disabled>签到中/);
+  await pending;
+  assert.deepEqual(calls, [["POST", id]]);
+  assert.match(render("success"), /<span .*已签<\/span>/);
+  assert.doesNotMatch(render("missed", "2026-10-24"), /<button/);
+});
+
 test("北京时间跨日后不沿用昨日已签；错过今日窗口显示未签而非已签或失败", () => {
   for (const [clock, text] of [["2026-10-25T00:01:00+08:00", "待签"], ["2026-10-25T09:31:00+08:00", "未签"]]) {
     const f = fixture(undefined, new Map(), Date.parse(clock));

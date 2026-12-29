@@ -82,6 +82,7 @@ func registerWebUIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/admin/api/account-add", handleWebUIAccountAdd)
 	mux.HandleFunc("/admin/api/account-cancel", handleWebUIAccountCancel)
 	mux.HandleFunc("/admin/api/account-delete", handleWebUIAccountDelete)
+	mux.HandleFunc("/admin/api/account-checkin", handleWebUIAccountCheckin)
 }
 
 // 只读日志视图，不参与任务调度。

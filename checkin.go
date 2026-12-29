@@ -26,6 +26,7 @@ var checkinZone = time.FixedZone("UTC+8", 8*60*60)
 var dailyCheckins = newDailyCheckinScheduler(checkinStateFile)
 
 type checkinStatusSnapshot struct {
+	ManualID string `json:"manualId,omitempty"`
 	Date     string `json:"date"`
 	Status   string `json:"status"` // pending/running/success/failed/missed/unsupported/unknown
 	Attempts int    `json:"attempts"`
@@ -589,6 +590,68 @@ func (s *dailyCheckinScheduler) run(ctx context.Context) {
 	}
 }
 
+// Bind the button to one account, Beijing day and attempt count. Replaying an
+// old click cannot claim another attempt even when the activity was inactive.
+func manualCheckinID(target checkinTarget, day string, p *checkinRecord) string {
+	if !target.eligible || p == nil || p.Status != "missed" || p.Attempts >= 2 {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%d", target.key, day, p.Attempts))))
+}
+
+func (s *dailyCheckinScheduler) claimManual(id string, targets []checkinTarget) (checkinJob, checkinTarget, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadLocked()
+	now := s.now()
+	day := checkinDay(now)
+	if s.blocked {
+		return checkinJob{}, checkinTarget{}, errors.New("签到状态不可用，已暂停签到")
+	}
+	if id != "" && s.doc.Date == day {
+		for _, target := range targets {
+			p := s.doc.Plans[target.key]
+			if manualCheckinID(target, day, p) != id {
+				continue
+			}
+			start, _, _ := checkinWindows(now)
+			job := checkinJob{key: target.key, date: day, attempt: p.Attempts + 1, end: start.Add(16 * time.Hour),
+				account: target.account, trace: newTraceID(), started: now}
+			p.Status, p.Attempts, p.LastAt = "running", job.attempt, now.UnixMilli()
+			p.Message = "正在手动签到"
+			p.RetryEnd = job.attempt == 2 || p.RetryAt <= p.LastAt
+			p.StartupAt = 0
+			if !s.saveLocked(job.trace) {
+				return checkinJob{}, checkinTarget{}, errors.New("无法保存签到状态，未发送请求")
+			}
+			return job, target, nil
+		}
+	}
+	return checkinJob{}, checkinTarget{}, errors.New("账号或签到状态已变化，请刷新后查看")
+}
+
+func handleWebUIAccountCheckin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	var input struct {
+		ID string `json:"id"`
+	}
+	if decodeAdminJSON(w, r, &input) != nil || len(input.ID) != 64 {
+		writeJSONError(w, http.StatusBadRequest, "无效的签到标识")
+		return
+	}
+	s := dailyCheckins
+	job, target, err := s.claimManual(input.ID, currentCheckinTargets())
+	if err != nil {
+		writeJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.runJob(context.WithoutCancel(r.Context()), job)
+	writeJSON(w, http.StatusOK, s.view(target, s.now()))
+}
+
 func (s *dailyCheckinScheduler) view(target checkinTarget, now time.Time) checkinStatusSnapshot {
 	out := checkinStatusSnapshot{Date: checkinDay(now), Status: "pending"}
 	if !target.supported {
@@ -605,6 +668,10 @@ func (s *dailyCheckinScheduler) view(target checkinTarget, now time.Time) checki
 	if s.doc.Date == out.Date {
 		if p := s.doc.Plans[target.key]; p != nil {
 			out.Status, out.Attempts, out.LastAt, out.Message = p.Status, p.Attempts, p.LastAt/1000, p.Message
+			out.ManualID = manualCheckinID(target, out.Date, p)
+			if out.ManualID != "" && p.Attempts == 0 {
+				out.Message = "今日自动签到时间已过，可手动签到"
+			}
 			if p.Status == "pending" && p.Attempts == 0 {
 				out.NextAt = p.FirstAt / 1000
 				if p.StartupAt != 0 {
@@ -692,7 +759,7 @@ func safeCheckinFailure(err error) string {
 }
 
 func checkinAccountWithTrace(ctx context.Context, acc *Account, trace string) (string, error) {
-	log.Printf("[每日签到] traceId=%s 阶段=请求入口 说明=仅使用已保存的随机计划，不模拟活动完成", trace)
+	log.Printf("[每日签到] traceId=%s 阶段=请求入口 说明=已保存签到尝试，不模拟活动完成", trace)
 	if acc == nil {
 		return "skipped", nil
 	}

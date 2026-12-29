@@ -1562,11 +1562,33 @@
     });
   }
 
+  var manualCheckins = new Set();
+  function manualCheckin(button) {
+    if (!button) return;
+    var id = button.getAttribute("data-account-checkin");
+    if (!id || button.disabled || manualCheckins.has(id)) return;
+    manualCheckins.add(id);
+    button.disabled = true;
+    button.textContent = "签到中…";
+    return api("/admin/api/account-checkin", {method: "POST", body: {id: id}, quiet: true}).then(function (result) {
+      var ok = result.status === "success";
+      showAlert(ok ? "今日已签到" : (result.message || "未完成签到，请查看账号状态"), ok);
+    }).catch(function (err) {
+      showAlert(err.detail || "签到结果未确认，请刷新查看", false);
+    }).finally(function () {
+      manualCheckins.delete(id);
+      button.textContent = "未签";
+      button.disabled = false;
+      state.policyVersion++;
+      return refreshActive();
+    });
+  }
+
   function accountRowActions(event) {
     var target = event && event.target;
     if (!target || typeof target.closest !== "function") return;
     var btn = target.closest("[data-account-delete]");
-    if (!btn) return;
+    if (!btn) return manualCheckin(target.closest("[data-account-checkin]"));
     var name = btn.getAttribute("data-account-delete");
     if (!name) return;
     if (!window.confirm("确定删除凭据 " + name + " ？\n\n" +
@@ -1598,6 +1620,12 @@
     var detail = "北京时间 " + today + " · " + message;
     if (c.date === today && c.nextAt) {
       detail += " · 计划 " + new Date(c.nextAt * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
+    }
+    if (status === "missed" && c.date === today && c.manualId) {
+      var busy = manualCheckins.has(c.manualId);
+      return '<button type="button" class="badge checkin-action" data-account-checkin="' + esc(c.manualId) +
+        '" title="' + esc(detail + " · 点击手动签到") + '" aria-label="' + esc((a.path || "") + " 手动签到") +
+        '"' + (busy ? " disabled" : "") + '>' + (busy ? "签到中…" : "未签") + '</button>';
     }
     return '<span class="badge ' + (styles[status] || "") + '" title="' + esc(detail) + '">' +
       (labels[status] || "未知") + '</span>';
