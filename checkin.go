@@ -54,6 +54,7 @@ type checkinDocument struct {
 }
 
 type checkinTarget struct {
+	immediate bool // 仅本轮入池时设置
 	key       string
 	account   *Account
 	supported bool
@@ -87,7 +88,7 @@ type dailyCheckinScheduler struct {
 
 func newDailyCheckinScheduler(file string) *dailyCheckinScheduler {
 	return &dailyCheckinScheduler{file: file, now: time.Now, random: randomCheckinOffset,
-		perform: checkinAccountWithTrace, active: map[string]bool{}}
+		perform: checkinAccountWithTrace}
 }
 
 func randomCheckinOffset(window time.Duration) (time.Duration, error) {
@@ -278,6 +279,8 @@ func (s *dailyCheckinScheduler) planAndClaim(now time.Time, targets []checkinTar
 			dirty = true
 		}
 	}
+	// 比较相邻两轮的账号身份。跨日仅重建计划，不把整个账号池当作新增。
+	previous := s.active
 	s.active = map[string]bool{}
 	var jobs []checkinJob
 	var eligible []checkinTarget
@@ -286,7 +289,6 @@ func (s *dailyCheckinScheduler) planAndClaim(now time.Time, targets []checkinTar
 			continue
 		}
 		s.active[target.key] = true
-		eligible = append(eligible, target)
 		p := s.doc.Plans[target.key]
 		if p == nil {
 			firstOffset, e1 := s.random(retry.Sub(start))
@@ -303,8 +305,16 @@ func (s *dailyCheckinScheduler) planAndClaim(now time.Time, targets []checkinTar
 				time.UnixMilli(p.RetryAt).In(checkinZone).Format("15:04:05"))
 			dirty = true
 			if p.FirstAt <= now.UnixMilli() && !(startup && !now.Before(start)) {
-				p.Status, p.Message = "missed", "今日随机签到时间已过；账号事件不触发补签"
+				p.Status, p.Message = "missed", "今日随机签到时间已过"
 			}
+		}
+		target.immediate = !startup && previous != nil && !previous[target.key] && p.Attempts == 0 &&
+			(p.Status == "pending" || p.Status == "missed") && p.StartupAt == 0
+		eligible = append(eligible, target)
+		if target.immediate {
+			// 新增凭据绕过首次窗口，仍由下方统一预占并落盘。
+			p.Status = "pending"
+			continue
 		}
 		if p.Status == "failed" && p.Attempts == 1 && !p.RetryEnd &&
 			(!now.Before(end) || startup && p.RetryAt <= now.UnixMilli() ||
@@ -334,7 +344,10 @@ func (s *dailyCheckinScheduler) planAndClaim(now time.Time, targets []checkinTar
 			continue
 		}
 		attempt, until := 0, retry
-		if p.Status == "pending" && p.Attempts == 0 && p.StartupAt != 0 &&
+		if target.immediate {
+			attempt, until = 1, dayEnd
+			p.RetryEnd = p.RetryAt <= now.UnixMilli()
+		} else if p.Status == "pending" && p.Attempts == 0 && p.StartupAt != 0 &&
 			!now.Before(start) && now.Before(dayEnd) && s.startupDueLocked(p) <= now.UnixMilli() {
 			attempt, until = 1, dayEnd
 		} else if !startup && p.Status == "pending" && p.Attempts == 0 && p.StartupAt == 0 &&
@@ -374,7 +387,7 @@ func (s *dailyCheckinScheduler) planAndClaim(now time.Time, targets []checkinTar
 	if nextMillis != s.lastNext || startup || dirty {
 		s.lastNext = nextMillis
 		logScheduledTask("daily_checkin", "scheduled", "", trace, time.Time{}, next,
-			"北京时间08:00–09:30随机；08:00后启动待签账号每隔一分钟补签；失败09:30–10:00仅重试一次；账号事件不触发补签")
+			"北京时间08:00–09:30随机；08:00后启动待签账号每隔一分钟补签；失败09:30–10:00仅重试一次；新增个人账号立即尝试签到")
 	}
 	return jobs
 }
@@ -522,6 +535,8 @@ func (s *dailyCheckinScheduler) runJob(ctx context.Context, job checkinJob) {
 			if !now.Before(retryEnd) {
 				p.RetryEnd = true
 				p.Message += "；已过今日失败重试窗口，不再重试"
+			} else if p.RetryEnd {
+				p.Message += "；今日预定重试时间已过，不再重试"
 			}
 		}
 	}
@@ -558,7 +573,7 @@ func (s *dailyCheckinScheduler) run(ctx context.Context) {
 		}
 	}
 	dispatch(s.planAndClaim(s.now(), currentCheckinTargets(), true))
-	log.Printf("[每日签到] traceId=%s 阶段=启动 结果=按北京时间恢复计划 说明=08:00前仅等待随机计划；08:00后待签账号立即开始一分钟间隔补签；账号事件不触发补签", newTraceID())
+	log.Printf("[每日签到] traceId=%s 阶段=启动 结果=按北京时间恢复计划 说明=08:00前存量账号等待随机计划；08:00后待签账号立即开始一分钟间隔补签；运行中新加入的个人账号立即尝试签到", newTraceID())
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {

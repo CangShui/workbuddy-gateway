@@ -200,14 +200,72 @@ func TestCheckinRestartDoesNotReplayFailuresOrInterruptedRequests(t *testing.T) 
 	}
 }
 
-func TestCheckinNewAccountsDoNotTriggerEarlyOrCatchupRequests(t *testing.T) {
-	s, now, target := checkinFixture(t)
-	s.planAndClaim(*now, nil, true)
-	if jobs := s.planAndClaim(checkinAt(8, 50), []checkinTarget{target}, false); len(jobs) != 0 {
-		t.Fatal("late account addition triggered catchup")
+func TestCheckinNewAccountsImmediate(t *testing.T) {
+	for _, at := range []time.Time{checkinAt(0, 1), checkinAt(8, 50), checkinAt(9, 59), checkinAt(23, 59)} {
+		t.Run(at.Format("1504"), func(t *testing.T) {
+			s, now, target := checkinFixture(t)
+			*now = at
+			s.planAndClaim(at, nil, true)
+			targets := []checkinTarget{target, target}
+			jobs := s.planAndClaim(at, targets, false)
+			if len(jobs) != 1 || jobs[0].attempt != 1 || !jobs[0].end.Equal(checkinAt(0, 0).AddDate(0, 0, 1)) {
+				t.Fatalf("unexpected jobs: %v", jobs)
+			}
+			if len(s.planAndClaim(at, targets, false)) != 0 {
+				t.Fatal("duplicate while running")
+			}
+			s.perform = func(context.Context, *Account, string) (string, error) { return "already", nil }
+			s.runJob(context.Background(), jobs[0])
+			s.planAndClaim(at, nil, false)
+			if len(s.planAndClaim(at, targets, false)) != 0 || s.view(target, at).Status != "success" {
+				t.Fatal("replayed after re-add")
+			}
+			restored := newDailyCheckinScheduler(s.file)
+			if len(restored.planAndClaim(at, targets, true)) != 0 || restored.view(target, at).Status != "success" {
+				t.Fatal("lost sign-in on restart")
+			}
+		})
 	}
-	if s.view(target, checkinAt(8, 50)).Status != "missed" {
-		t.Fatal("past plan should be marked missed")
+}
+
+func TestCheckinNewAfterRetryTimeDoesNotReplay(t *testing.T) {
+	s, now, target := checkinFixture(t)
+	*now = checkinAt(9, 59) // fixture 的重试时间是 09:45
+	s.planAndClaim(*now, nil, true)
+	targets := []checkinTarget{target}
+	jobs := s.planAndClaim(*now, targets, false)
+	if len(jobs) != 1 {
+		t.Fatal("missing immediate check-in")
+	}
+	s.perform = func(context.Context, *Account, string) (string, error) {
+		return "", context.DeadlineExceeded
+	}
+	s.runJob(context.Background(), jobs[0])
+	s.planAndClaim(*now, nil, false)
+	if len(s.planAndClaim(*now, targets, false)) != 0 || !s.doc.Plans[target.key].RetryEnd {
+		t.Fatal("replayed expired retry on re-add")
+	}
+}
+
+func TestCheckinNewIntlAfterWindow(t *testing.T) {
+	s, now, target := intlCheckinFixture(t)
+	*now = checkinAt(16, 30)
+	s.planAndClaim(*now, nil, true)
+	var calls atomic.Int32
+	withIntlCheckinUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/billing/meter/checkin-activity-status" {
+			t.Error("already signed account must not claim")
+		}
+		fmt.Fprint(w, `{"code":0,"data":{"active":true,"today_checked_in":true}}`)
+	})
+	jobs := s.planAndClaim(*now, []checkinTarget{target}, false)
+	if len(jobs) != 1 {
+		t.Fatal("missing immediate check-in")
+	}
+	s.runJob(context.Background(), jobs[0])
+	if calls.Load() != 1 || s.view(target, *now).Status != "success" {
+		t.Fatal("unexpected international result")
 	}
 }
 
@@ -419,7 +477,7 @@ func TestCheckinSnapshotAndTableShowTodayWithoutChangingModelLedger(t *testing.T
 		t.Fatal("reading status rewrote the schedule")
 	}
 	row := taskByID(t, taskViewDefinitions(), "daily_checkin")
-	if row.Schedule != "每日上午随机时间签到" {
+	if row.Schedule != "每日上午随机签到，新增个人账号立即尝试" {
 		t.Fatalf("task page advertises old scheduling semantics: %s", row.Schedule)
 	}
 }
