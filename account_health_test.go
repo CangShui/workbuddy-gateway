@@ -394,6 +394,7 @@ func TestModelCooldownAlertsNoticeBeijingAndExpiry(t *testing.T) {
 		ModelStates: map[string]modelStateSnapshot{
 			"Model-X":       {CooldownUntil: until},
 			"expired-model": {CooldownUntil: base - 1},
+			"quota-blocked": {QuotaBlocked: true, LastReason: "14018"},
 		},
 	}}
 	marks := recordAccountAlertMarks(rows, base, "mc-test")

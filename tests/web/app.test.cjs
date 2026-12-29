@@ -299,6 +299,14 @@ test("页面移除统计落盘徽标和摘要卡四分之一圆装饰，选项�
   audit("布局精简与自适应通过", {stats_badge_removed: true, quarter_circle_removed: true, tabs_5_of_6_capped_4k: true});
 });
 
+test("首页注意使用淡黄色，重要保留橙色，独立于积分耗尽徽标", () => {
+  const css = fs.readFileSync(path.join(projectRoot, "web/style.css"), "utf8");
+  assert.match(css, /\.alert-warning\s*\{[^}]*--alert-color:\s*var\(--alert-warning-color\)/);
+  assert.match(css, /--alert-warning-bg:\s*#fff5b8/);
+  assert.match(css, /--alert-warning-text:\s*#ffed99/);
+  assert.match(css, /\.alert-important\s*\{[^}]*--alert-color:\s*#ce7620/);
+});
+
 test("新状态快照恢复后立即剔除旧告警，无需等待再次扫描日志", () => {
   const f = fixture();
   const payload = {alerts: [

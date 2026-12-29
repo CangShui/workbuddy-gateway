@@ -250,9 +250,10 @@ func TestModelServableLocked(t *testing.T) {
 		t.Fatal("normal account should serve")
 	}
 	emptyFree := &Account{Path: "b.json", Auth: &StoredAuth{}, QuotaExhausted: true, ModelStates: map[string]*modelRuntimeState{
-		"free": {CostClass: modelCostFree},
-		"paid": {CostClass: modelCostPaid},
-		"cool": {CostClass: modelCostFree, CooldownUntil: now.Add(time.Hour)},
+		"free":    {CostClass: modelCostFree},
+		"paid":    {CostClass: modelCostPaid},
+		"cool":    {CostClass: modelCostFree, CooldownUntil: now.Add(time.Hour)},
+		"blocked": {CostClass: modelCostFree, QuotaBlocked: true},
 	}}
 	if !modelServableLocked(emptyFree, "free", now) {
 		t.Fatal("zero-quota account should serve known free model")
@@ -262,6 +263,9 @@ func TestModelServableLocked(t *testing.T) {
 	}
 	if modelServableLocked(emptyFree, "cool", now) {
 		t.Fatal("model cooldown must block")
+	}
+	if modelServableLocked(emptyFree, "blocked", now) || !modelServableLocked(emptyFree, "unknown", now) {
+		t.Fatal("exclude quota-blocked free models but count eligible probes")
 	}
 }
 
