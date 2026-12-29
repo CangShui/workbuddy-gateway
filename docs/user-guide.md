@@ -121,7 +121,7 @@ workbuddy-gateway [command] [options]
 | `-addr <ip>` | `127.0.0.1` | 网关监听地址 |
 | `-port <port>` | `8317` | API 监听端口；显式传入时覆盖 `config.json` 的 `gateway.apiPort` |
 | `-auth <path>` | 自动发现 | 凭据文件路径，支持逗号分隔多个 |
-| `-auth-dir <dir>` | 空 | 凭据目录，自动加载目录内所有 `workbuddy*.json` |
+| `-auth-dir <dir>` | 空 | 凭据目录，自动加载目录内所有 `WB001.json` 至 `WB999.json` 或 `workbuddy*.json` |
 | `-proxy <url>` | 空 | 上游请求代理，如 `http://127.0.0.1:7890`、`socks5://...` |
 | `-verbose` | `false` | 输出详细调试日志 |
 | `-intl` | `false` | 仅 `login` 生效：登录国际站 |
@@ -553,7 +553,7 @@ workbuddy-gateway serve -keepalive-hours ""
 启动本地网关，默认命令。
 
 ```bash
-# 默认监听 127.0.0.1:8317，自动加载当前目录下所有 workbuddy*.json
+# 默认监听 127.0.0.1:8317，自动加载当前目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json
 workbuddy-gateway serve
 
 # 自定义端口与监听地址
@@ -562,7 +562,7 @@ workbuddy-gateway serve -port 9000 -addr 0.0.0.0
 # 显式指定多个凭据文件（逗号分隔，轮询）
 workbuddy-gateway serve -auth workbuddy.json,workbuddy2.json
 
-# 目录模式：加载目录内所有 workbuddy*.json
+# 目录模式：加载目录内所有 WB001.json 至 WB999.json 和 workbuddy*.json
 workbuddy-gateway serve -auth-dir ./auths
 
 # 上游走代理 + 详细日志（客户端鉴权在 config.json 的 gateway 段配置）
@@ -706,9 +706,9 @@ workbuddy-gateway login -intl -auth workbuddy-intl.json
 
 说明：
 
-- 默认保存到 `workbuddy.json`；`-auth` 可指定其他路径。
+- 默认从 `WB001.json` 开始自动编号，与网页版共用规则。可用 `-auth` 指定路径。
 - 国际站凭据写入 `edition: "intl"`，与国内站凭据可混挂在同一账号池。
-- 重新登录会覆盖原凭据并自动清除该账号的失效标记，无需重启服务（热加载会生效）。
+- 用 `-auth` 指定原文件重新登录会覆盖该凭据并自动清除该账号的失效标记，无需重启服务（热加载会生效）。
 
 ---
 
@@ -890,14 +890,14 @@ systemctl restart workbuddy-gateway
 账号池页顶部有「添加账号」，点开后：
 
 1. 选择**国内站**或**国际站**；
-2. 填**凭据名**，默认是运行目录下第一个没被占用的 `workbuddyN.json`。只能改文件名，落地目录固定为程序运行目录（设置了 `-auth-dir` 时用该目录），页面不展示绝对路径；
+2. 填**凭据名**，按目录中已有 WB 最大编号递增，例如已有 `WB003.json` 时默认填入 `WB004.json`。到 `WB999.json` 后从 001 起查找空号，已停用和等待扫码的编号也会跳过。旧版文件保留原名，不占用 WB 编号。只能改文件名，落地目录固定为程序运行目录（设置了 `-auth-dir` 时用该目录），页面不展示绝对路径；
 3. 点「获取登录接口」，表单内直接显示**登录链接与二维码**，链接旁有「复制链接」按钮；
 4. 手机扫码授权后，网关自动写入凭据、自动并入账号池并触发额度扫描，**不需要重启服务**。
 5. 登录成功后，表单会清除旧二维码和链接，保留站点并自动填入下一个可用的凭据名。直接再点「获取登录接口」即可添加下一个账号。若扫码期间已手动填入其他文件名，页面保留该输入。
 
 这条流程与命令行 `workbuddy-gateway login -auth <文件>`（国际站加 `-intl`）**复用同一套登录实现**，行为一致，不会出现两套逻辑漂移。登录会话有时限（国内站 5 分钟、国际站 15 分钟），页面会显示剩余时间；超时后提示登录链接已失效并停止轮询，点「关闭」也会停止轮询，两种情况都不写入任何文件。
 
-账号表每行末列有「删除」按钮：确认后按该行的路径删除对应凭据、清理失效标记，并立即从账号池移除。历史统计与日志保留。不同目录下的同名凭据可以分别删除；路径不匹配时，只有能唯一确定目标的文件名才会被接受。目标必须在账号池中，文件名须符合 `workbuddy*.json`，目录和符号链接不能删除。
+账号表每行末列有「删除」按钮：确认后按该行的路径删除对应凭据、清理失效标记，并立即从账号池移除。历史统计与日志保留。不同目录下的同名凭据可以分别删除；路径不匹配时，只有能唯一确定目标的文件名才会被接受。目标必须在账号池中，文件名须符合 `WB001.json` 至 `WB999.json` 或 `workbuddy*.json`，目录和符号链接不能删除。
 
 #### 只读定时任务与访问设置
 
@@ -1025,7 +1025,7 @@ workbuddy-gateway reset
 - `*.disabled` / `*.json.disabled`（授权失效标记）
 - `logs/`（运行日志）
 
-保留：`workbuddy*.json` 登录凭据。
+保留：`WB001.json` 至 `WB999.json` 或 `workbuddy*.json` 登录凭据。
 
 清理后会立即重新拉取模型目录与倍率。账号账本同时存在于 `serve` 进程内存中，若服务正在运行，请重启使其同步归零：
 
@@ -1429,7 +1429,7 @@ ExecStart=/opt/workbuddy-gateway/workbuddy-gateway serve -addr 0.0.0.0
 
 ## 安全提示
 
-- `workbuddy*.json` 包含真实访问凭据（Access Token / Refresh Token），**严禁提交到 Git 或公开分享**；本仓库 `.gitignore` 已排除。
+- `WB001.json` 至 `WB999.json` 或 `workbuddy*.json` 包含真实访问凭据（Access Token / Refresh Token），**严禁提交到 Git 或公开分享**；本仓库 `.gitignore` 已排除。
 - 网关默认只监听 `127.0.0.1`。需要局域网 / 公网访问时改用 `-addr 0.0.0.0`，并在 `config.json` 中开启模型 API Key 校验（`gateway.apiKeyEnabled`），或置于反向代理之后。
 - `config.json` 中的 `gateway.adminKey` 与 `gateway.apiKeys`（旧字段 `gateway.apiKey`）按要求明文保存，请限制该文件权限；网页「访问设置」页的 Key 列表只显示掩码，点「显示」才单独请求一次明文，明文不写日志、不写浏览器存储；网页配置预览隐藏 Key，管理员明确确认编辑警告后才在编辑器显示真实 Key。不要分享编辑器截图或在公共设备上编辑，完整配置只保留在当前页面内存中，不进入审计日志。
 - `/admin/probe` 仅接受回环来源调用。

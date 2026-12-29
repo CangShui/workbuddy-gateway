@@ -27,6 +27,21 @@ import (
 // accountFileNamePattern 限定新增账号只能填一个文件名，不接受目录或通配符。
 var accountFileNamePattern = regexp.MustCompile(`^workbuddy[A-Za-z0-9._-]*\.json$`)
 
+func wbCredentialNumber(name string) int {
+	if len(name) != len("WB001.json") || !strings.HasPrefix(name, "WB") || !strings.HasSuffix(name, ".json") {
+		return 0
+	}
+	n, err := strconv.Atoi(name[2:5])
+	if err != nil || name[2] < '0' || name[2] > '9' {
+		return 0
+	}
+	return n
+}
+
+func validAccountFileName(name string) bool {
+	return wbCredentialNumber(name) > 0 || accountFileNamePattern.MatchString(name)
+}
+
 // accountCredentialDir 返回凭据落地目录：-auth-dir 优先，否则就是程序运行目录。
 func accountCredentialDir() (string, error) {
 	accountMu.Lock()
@@ -51,8 +66,8 @@ func resolveCredentialPath(name string) (string, error) {
 	if name != filepath.Base(name) || strings.ContainsAny(name, `/\*?[]`) {
 		return "", errors.New("凭据名只能是文件名，不能包含目录或通配符")
 	}
-	if !accountFileNamePattern.MatchString(name) {
-		return "", errors.New("凭据名需以 workbuddy 开头、以 .json 结尾，只能用字母数字和 . _ -")
+	if !validAccountFileName(name) {
+		return "", errors.New("凭据名需为 WB001.json 至 WB999.json，或旧版 workbuddy*.json（仅字母数字和 . _ -）")
 	}
 	dir, err := accountCredentialDir()
 	if err != nil {
@@ -61,28 +76,42 @@ func resolveCredentialPath(name string) (string, error) {
 	return filepath.Join(dir, name), nil
 }
 
-// suggestCredentialFileName 取目录下第一个没被占用的 workbuddyN.json。
+// 按 WB 最大编号递增，达到 999 后才回填空号。旧版文件不占 WB 编号。
 func suggestCredentialFileName() string {
-	used := map[int]bool{}
 	dir, err := accountCredentialDir()
-	if err == nil {
-		if entries, readErr := os.ReadDir(dir); readErr == nil {
-			for _, e := range entries {
-				name := strings.TrimSuffix(e.Name(), ".disabled")
-				if !strings.HasPrefix(name, "workbuddy") || !strings.HasSuffix(name, ".json") {
-					continue
-				}
-				if n, convErr := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, "workbuddy"), ".json")); convErr == nil {
-					used[n] = true
-				}
-			}
-		}
+	if err != nil {
+		return ""
 	}
-	for n := 1; ; n++ {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	var used [1000]bool
+	highest := 0
+	mark := func(name string) {
+		n := wbCredentialNumber(name)
+		used[n] = true
+		highest = max(highest, n)
+	}
+	for _, entry := range entries {
+		mark(strings.TrimSuffix(entry.Name(), ".disabled"))
+	}
+	loginSessionsMu.Lock()
+	for _, s := range loginSessions {
+		s.mu.Lock()
+		if s.status == "pending" {
+			mark(s.File)
+		}
+		s.mu.Unlock()
+	}
+	loginSessionsMu.Unlock()
+	for i := 0; i < 999; i++ {
+		n := (highest+i)%999 + 1
 		if !used[n] {
-			return fmt.Sprintf("workbuddy%d.json", n)
+			return fmt.Sprintf("WB%03d.json", n)
 		}
 	}
+	return ""
 }
 
 // loginSession 是一次进行中的扫码登录。CLI 的 login 与网页新增账号共用这条路径，
@@ -247,7 +276,7 @@ func ensureCLIAuthURLVersion(rawURL, ver string) string {
 }
 
 // beginAccountLogin 复用 CLI login 的同一条流程：先取 state 与二维码，再轮询换取 token 并落地凭据。
-func beginAccountLogin(site, targetPath string) (*loginSession, error) {
+func beginAccountLogin(site, targetPath string, overwrite bool) (*loginSession, error) {
 	prof := profileForEdition(site)
 	client := &http.Client{Timeout: 30 * time.Second, Jar: cfg.HttpClient.Jar}
 	var stateHeaders func(*http.Request)
@@ -296,11 +325,11 @@ func beginAccountLogin(site, targetPath string) (*loginSession, error) {
 		AuthURL: st.AuthURL, state: st.State, deadline: time.Now().Add(prof.LoginTTL),
 		client: client, prof: prof, cancel: cancel, status: "pending",
 	}
-	go s.run(ctx, targetPath, pollHeaders)
+	go s.run(ctx, targetPath, pollHeaders, overwrite)
 	return s, nil
 }
 
-func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders func(*http.Request)) {
+func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders func(*http.Request), overwrite bool) {
 	trace := newTraceID()
 	log.Printf("[网页登录] traceId=%s 阶段=开始 站点=%s 凭据=%s 说明=已复用 CLI login 同一流程，等待扫码授权",
 		trace, s.Site, filepath.Base(targetPath))
@@ -353,7 +382,7 @@ func (s *loginSession) run(ctx context.Context, targetPath string, pollHeaders f
 				},
 				Account: StoredAccount{UID: acct.UID, EnterpriseID: acct.EnterpriseID, Nickname: acct.Nickname},
 			}
-			if err := saveAuthTo(targetPath, sa); err != nil {
+			if err := writeAccountAuth(targetPath, sa, overwrite); err != nil {
 				log.Printf("[网页登录] traceId=%s 阶段=写入凭据 结果=失败 凭据=%s 原因=%v 业务影响=账号未加入账号池",
 					trace, filepath.Base(targetPath), err)
 				s.finish("failed", "保存凭据失败："+err.Error(), nil, "")
@@ -431,8 +460,8 @@ func deleteAccountCredential(name, trace string) (string, error) {
 		}
 		target = nameMatches[0]
 	}
-	if !accountFileNamePattern.MatchString(filepath.Base(target)) {
-		return "", errors.New("凭据名不符合 workbuddy*.json，拒绝删除")
+	if !validAccountFileName(filepath.Base(target)) {
+		return "", errors.New("凭据名不符合 WB001.json 至 WB999.json 或 workbuddy*.json，拒绝删除")
 	}
 	resolved, err := filepath.Abs(target)
 	if err != nil {
@@ -542,7 +571,7 @@ func handleWebUIAccountAdd(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "同名凭据已存在，请换一个名字")
 			return
 		}
-		s, err := beginAccountLogin(site, target)
+		s, err := beginAccountLogin(site, target, false)
 		if err != nil {
 			log.Printf("[账号新增] traceId=%s 阶段=获取登录接口 结果=失败 站点=%s 原因=%v 业务影响=未创建登录会话", trace, site, err)
 			writeJSONError(w, http.StatusBadGateway, err.Error())

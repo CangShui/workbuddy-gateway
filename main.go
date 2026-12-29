@@ -454,7 +454,7 @@ type Config struct {
 	AdminKey           string
 	AuthFile           string
 	AuthDir            string
-	AuthExplicit       bool // 用户是否显式指定了 -auth（未指定时自动扫描目录下所有 workbuddy*.json）
+	AuthExplicit       bool // 用户是否显式指定了 -auth（未指定时自动扫描目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json）
 	LoginIntl          bool // login -intl：登录国际站 (www.workbuddy.ai，浏览器内完成登录)
 	APIKey             string
 	APIKeys            []string // 运行时生效的多条模型 Key；cfg.APIKey 是第一条的兼容镜像
@@ -620,7 +620,7 @@ func main() {
 	fs.StringVar(&cfg.Addr, "addr", "127.0.0.1", "网关监听地址")
 	fs.IntVar(&cfg.Port, "port", defaultAPIPort, "API 监听端口（显式传入时覆盖 config.json 的 gateway.apiPort）")
 	fs.StringVar(&cfg.AuthFile, "auth", "workbuddy.json", "凭据存储文件路径（支持逗号分隔多个文件实现多账号）")
-	fs.StringVar(&cfg.AuthDir, "auth-dir", "", "凭据目录：自动加载目录下所有 workbuddy*.json 作为多账号池")
+	fs.StringVar(&cfg.AuthDir, "auth-dir", "", "凭据目录：自动加载目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json 作为多账号池")
 	fs.StringVar(&cfg.ProxyURL, "proxy", "", "可选：上游请求代理 (如 http://127.0.0.1:7890)")
 	fs.StringVar(&legacyAPIKeyFlag, "api-key", "", "")
 	// 自定义参数错误提示，避免默认 PrintDefaults 把兼容占位参数列出来。
@@ -645,7 +645,7 @@ func main() {
 	cfg.KeepaliveHours = []int(keepaliveHours)
 
 	// 检测 -auth 是否被显式指定：
-	// 若未指定 -auth 且未指定 -auth-dir，则自动扫描当前目录下所有 workbuddy*.json 组成账号池，
+	// 若未指定 -auth 且未指定 -auth-dir，则自动扫描当前目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json 组成账号池，
 	// 这样把多个凭据文件放进工作目录即可自动多账号，无需手写参数。
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "auth" {
@@ -771,8 +771,8 @@ func printHelp() {
   -addr <ip>        网关监听地址 (默认: 127.0.0.1)
   -port <port>      网关监听端口 (默认: 8317)
   -auth <path>      凭据文件路径；支持逗号分隔多个文件实现多账号
-                    (默认: 自动发现当前目录下所有 workbuddy*.json)
-  -auth-dir <dir>   凭据目录：自动加载目录下所有 workbuddy*.json 作为账号池
+                    (默认: 自动发现当前目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json)
+  -auth-dir <dir>   凭据目录：自动加载目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json 作为账号池
   -intl             login 专用：登录国际站 www.workbuddy.ai（浏览器内完成登录）
   -reload-interval <sec>
                     账号池热加载扫描间隔（默认 5 秒，0 关闭）：运行期自动发现
@@ -808,19 +808,19 @@ monitor 选项:
   -lines <n>        每次刷新展示的最近日志行数 (默认: 15)
 
 多账号说明:
-  # 登录第二个账号（保存到不同文件）
+  # 默认 login 自动编号 WB001.json 至 WB999.json，也可指定文件
   workbuddy-gateway login -auth workbuddy2.json
 
   # 登录国际站账号（www.workbuddy.ai，浏览器内完成登录）
   workbuddy-gateway login -intl -auth workbuddy-intl.json
 
   # 自动发现：把多个凭据文件放进工作目录即可自动多账号（无需任何参数）
-  workbuddy-gateway serve        # 自动加载 ./workbuddy*.json
+  workbuddy-gateway serve        # 自动加载 WB001.json 至 WB999.json 和 workbuddy*.json
 
   # 启动时指定多个凭据文件（轮询 + 429 自动冷却代偿；国内/国际可混挂）
   workbuddy-gateway serve -auth workbuddy.json,workbuddy2.json
 
-  # 或使用目录模式：目录内所有 workbuddy*.json 自动组成账号池
+  # 或使用目录模式：目录内所有 WB001.json 至 WB999.json 和 workbuddy*.json 自动组成账号池
   workbuddy-gateway serve -auth-dir ./auths
 
   # 运行期新增/更新/删除凭据文件会自动热加载（默认每 5 秒），无需重启 serve
@@ -984,6 +984,10 @@ func saveAuth(sa *StoredAuth) error {
 // saveAuthTo 将凭据写入指定路径（多账号模式使用）。
 // 写入成功后清除该路径的失效标记（表示账号已重新登录）。
 func saveAuthTo(path string, sa *StoredAuth) error {
+	return writeAccountAuth(path, sa, true)
+}
+
+func writeAccountAuth(path string, sa *StoredAuth, overwrite bool) error {
 	registerCredentialSecrets(sa)
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {
@@ -993,7 +997,25 @@ func saveAuthTo(path string, sa *StoredAuth) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	// 扫码期间另一个登录可能已写入同名文件。仅显式重新登录和续期允许覆盖。
+	flags := os.O_WRONLY | os.O_CREATE
+	if overwrite {
+		flags |= os.O_TRUNC
+	} else {
+		flags |= os.O_EXCL
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return errors.New("同名凭据已存在，请换一个名字")
+		}
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return err
 	}
 	clearDisabledMarker(path)
@@ -1020,6 +1042,9 @@ func loadAccountFile(path string) (*StoredAuth, error) {
 // isCredentialFile 判断自动发现模式下文件名是否为凭据文件。
 // 排除运行时产物：workbuddy-status.json（monitor 状态快照）等。
 func isCredentialFile(name string) bool {
+	if wbCredentialNumber(name) > 0 {
+		return true
+	}
 	if !strings.HasPrefix(name, "workbuddy") || !strings.HasSuffix(name, ".json") {
 		return false
 	}
@@ -1027,9 +1052,9 @@ func isCredentialFile(name string) bool {
 }
 
 // collectConfiguredAuthPaths 解析应加载的凭据路径列表：
-//  1. -auth-dir 指定目录 → 目录下所有 workbuddy*.json
+//  1. -auth-dir 指定目录 → 目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json
 //  2. 显式 -auth → 逗号分隔的凭据文件列表（保持用户顺序）
-//  3. 均未指定（自动发现模式）→ 扫描当前目录下所有 workbuddy*.json，
+//  3. 均未指定（自动发现模式）→ 扫描当前目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json，
 //     这样把多个凭据文件放进工作目录即可自动组成多账号池；若一个都没有则回退默认 cfg.AuthFile
 func collectConfiguredAuthPaths() []string {
 	var paths []string
@@ -1077,8 +1102,8 @@ func collectConfiguredAuthPaths() []string {
 }
 
 // loadAccounts 构建账号池。
-// -auth 支持逗号分隔多个凭据文件；-auth-dir 自动加载目录下所有 workbuddy*.json；
-// 两者都未指定时自动发现当前目录下所有 workbuddy*.json（多账号免参数）。
+// -auth 支持逗号分隔多个凭据文件；-auth-dir 自动加载目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json；
+// 两者都未指定时自动发现当前目录下所有 WB001.json 至 WB999.json 和 workbuddy*.json（多账号免参数）。
 func loadAccounts() error {
 	accountMu.Lock()
 	defer accountMu.Unlock()
@@ -1685,7 +1710,7 @@ func loadDisabledMarkers() {
 					continue
 				}
 				name := e.Name()
-				if strings.HasPrefix(name, "workbuddy") && strings.HasSuffix(name, ".json.disabled") {
+				if strings.HasSuffix(name, ".json.disabled") && isCredentialFile(strings.TrimSuffix(name, ".disabled")) {
 					markerPaths = append(markerPaths, name)
 				}
 			}
@@ -3250,7 +3275,16 @@ func runLogin() {
 	fmt.Println("正在生成登录凭据与二维码...")
 
 	// 与网页「添加账号」共用同一条登录流程，避免 CLI 与网页两套实现漂移。
-	s, err := beginAccountLogin(site, cfg.AuthFile)
+	target := cfg.AuthFile
+	if !cfg.AuthExplicit {
+		name := suggestCredentialFileName()
+		if name == "" {
+			fmt.Println("无可用 WB 编号或凭据目录不可读，请检查目录或使用 -auth 指定文件。")
+			return
+		}
+		target = filepath.Join(cfg.AuthDir, name)
+	}
+	s, err := beginAccountLogin(site, target, cfg.AuthExplicit)
 	if err != nil {
 		fmt.Printf("%v\n", err)
 		return
@@ -3282,7 +3316,7 @@ func runLogin() {
 					fmt.Printf("访问令牌有效期至: %s\n", time.Unix(exp, 0).Format("2006-01-02 15:04:05"))
 				}
 			}
-			fmt.Printf("凭据已成功保存到: %s\n", cfg.AuthFile)
+			fmt.Printf("凭据已成功保存到: %s\n", target)
 			fmt.Println("\n现在可以启动网关服务：")
 			fmt.Println("  workbuddy-gateway serve")
 			return

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +22,7 @@ func TestResolveCredentialPathRejectsEscapes(t *testing.T) {
 	if filepath.Base(path) != "workbuddy4.json" || !filepath.IsAbs(path) {
 		t.Fatalf("应解析成运行目录下的绝对路径: %s", path)
 	}
-	for _, bad := range []string{"", "  ", "other.json", "../workbuddy1.json", "sub/workbuddy1.json",
+	for _, bad := range []string{"", "  ", "other.json", "WB000.json", "WB1000.json", "WB3.json", "WB+01.json", "../WB003.json", "../workbuddy1.json", "sub/workbuddy1.json",
 		`sub\workbuddy1.json`, "workbuddy1.json/../workbuddy2.json", "workbuddy*.json"} {
 		if _, err := resolveCredentialPath(bad); err == nil {
 			t.Fatalf("应拒绝越界或非法的凭据名: %q", bad)
@@ -31,13 +32,76 @@ func TestResolveCredentialPathRejectsEscapes(t *testing.T) {
 
 func TestSuggestCredentialFileNameSkipsUsed(t *testing.T) {
 	chdirTemp(t)
+	previousDir, previousExplicit := cfg.AuthDir, cfg.AuthExplicit
+	cfg.AuthDir, cfg.AuthExplicit = "", false
+	t.Cleanup(func() { cfg.AuthDir, cfg.AuthExplicit = previousDir, previousExplicit })
 	for _, name := range []string{"workbuddy1.json", "workbuddy3.json", "workbuddy3.json.disabled", "other.json"} {
 		if err := os.WriteFile(name, []byte("{}"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := suggestCredentialFileName(); got != "workbuddy2.json" {
-		t.Fatalf("应跳过已占用的 1 与 3，实际 %s", got)
+	if got := suggestCredentialFileName(); got != "WB001.json" {
+		t.Fatalf("旧版文件不占用 WB 编号，实际 %s", got)
+	}
+	path, err := resolveCredentialPath("WB003.json")
+	if err != nil || writeAccountAuth(path, &StoredAuth{}, false) != nil {
+		t.Fatal("无法创建新格式凭据", err)
+	}
+	if got := suggestCredentialFileName(); got != "WB004.json" {
+		t.Fatalf("应从 WB003 递增，实际 %s", got)
+	}
+	if err := writeAccountAuth(path, &StoredAuth{}, false); err == nil {
+		t.Fatal("不能覆盖扫码期间被占用的文件")
+	}
+	if got := strings.Join(collectConfiguredAuthPaths(), ","); got != "WB003.json,workbuddy1.json,workbuddy3.json" {
+		t.Fatalf("新旧格式应同时加载: %s", got)
+	}
+	cfg.AuthDir = t.TempDir()
+	for i := 1; i <= 999; i++ {
+		if i == 2 {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(cfg.AuthDir, fmt.Sprintf("WB%03d.json", i)), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := suggestCredentialFileName(); got != "WB002.json" {
+		t.Fatalf("到 999 后应回填空号，实际 %s", got)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.AuthDir, "WB002.json.disabled"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := suggestCredentialFileName(); got != "" {
+		t.Fatalf("不应超过 999 或复用停用编号: %s", got)
+	}
+}
+
+func TestWBLoginAndLegacyCredentialCoexist(t *testing.T) {
+	isolatedGatewayConfig(t)
+	chdirTemp(t)
+	cfg.AuthExplicit, cfg.AuthDir = false, ""
+	const legacy = `{"auth":{"accessToken":"synthetic-old"},"account":{"uid":"old"}}`
+	if err := os.WriteFile("workbuddy12.json", []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	name := suggestCredentialFileName()
+	auth := &StoredAuth{Auth: StoredTokens{AccessToken: "synthetic-new"}, Account: StoredAccount{UID: "new"}}
+	if err := writeAccountAuth(name, auth, false); err != nil {
+		t.Fatal(err)
+	}
+	accountMu.Lock()
+	old := accounts
+	accounts = nil
+	accountMu.Unlock()
+	t.Cleanup(func() { accountMu.Lock(); accounts = old; accountMu.Unlock() })
+	if _, err := reloadAccountsResult("wb-test"); err != nil || len(accounts) != 2 {
+		t.Fatalf("两种凭据应进入账号池: %v", err)
+	}
+	if _, err := deleteAccountCredential("WB001.json", "wb-test"); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile("workbuddy12.json"); err != nil || string(raw) != legacy || len(accounts) != 1 {
+		t.Fatal("旧版凭据应保留原名、原内容并继续加载")
 	}
 }
 
@@ -179,7 +243,7 @@ func TestAccountAddEndpointValidatesInputWithoutUpstream(t *testing.T) {
 
 func TestAccountAddDoneSuggestsNextAvailableFile(t *testing.T) {
 	chdirTemp(t)
-	s := &loginSession{ID: newLoginSessionID(), File: "workbuddy1.json", status: "pending"}
+	s := &loginSession{ID: newLoginSessionID(), File: "WB001.json", status: "pending"}
 	loginSessionsMu.Lock()
 	loginSessions[s.ID] = s
 	loginSessionsMu.Unlock()
@@ -197,14 +261,17 @@ func TestAccountAddDoneSuggestsNextAvailableFile(t *testing.T) {
 	if query()["defaultFile"] != nil {
 		t.Fatal("等待扫码时不应切换凭据名")
 	}
-	for _, name := range []string{s.File, "workbuddy2.json.disabled", "workbuddy4.json"} {
+	if got := suggestCredentialFileName(); got != "WB002.json" {
+		t.Fatalf("应跳过等待扫码的编号，实际 %s", got)
+	}
+	for _, name := range []string{s.File, "WB002.json.disabled", "workbuddy4.json"} {
 		if err := os.WriteFile(name, []byte("{}"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	s.finish("done", "", nil, s.File)
-	if data := query(); data["savedAs"] != s.File || data["defaultFile"] != "workbuddy3.json" {
-		t.Fatalf("保存后应跳过占用编号并填补空缺: %v", data)
+	if data := query(); data["savedAs"] != s.File || data["defaultFile"] != "WB003.json" {
+		t.Fatalf("保存后应跳过已占用编号: %v", data)
 	}
 }
 
@@ -323,7 +390,7 @@ func TestBeginAccountLoginCNUsesCLI21913Headers(t *testing.T) {
 	t.Cleanup(func() { profileCN.Base, cfg.HttpClient = oldBase, oldClient })
 
 	target := filepath.Join(t.TempDir(), "workbuddy-login-test.json")
-	sess, err := beginAccountLogin("cn", target)
+	sess, err := beginAccountLogin("cn", target, false)
 	if err != nil {
 		t.Fatalf("beginAccountLogin failed: %v", err)
 	}

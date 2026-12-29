@@ -10,7 +10,7 @@ import (
 // -----------------------------------------------------------------------------
 // reset 命令
 //
-// 清空除登录凭据（workbuddy*.json）以外的全部本地数据：
+// 清空除登录凭据（WB001.json 至 WB999.json 和 workbuddy*.json）以外的全部本地数据：
 //   - 状态快照 workbuddy-status.json
 //   - 模型缓存 wb-models-cache.json（含倍率与价格探测结论）
 //   - 失效标记 *.disabled / *.json.disabled

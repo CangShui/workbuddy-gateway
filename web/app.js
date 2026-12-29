@@ -1473,7 +1473,7 @@
     state.addAccountDeadline = 0;
     return api("/admin/api/account-add").then(function (data) {
       $("addFile").value = data.defaultFile || "";
-      $("addAccountStatus").textContent = "";
+      $("addAccountStatus").textContent = data.defaultFile ? "" : "无可用 WB 编号或凭据目录不可读，请检查目录或手动填写凭据名。";
     }).catch(function () {
       $("addAccountStatus").textContent = "读取默认凭据名失败，可手动填写。";
     });
@@ -1541,6 +1541,7 @@
           $("addFile").value = data.defaultFile || "";
         }
         $("addAccountStatus").textContent = "登录成功，凭据已保存为 " + (data.savedAs || "") + "，账号池已自动加载。";
+        if (!$("addFile").value) $("addAccountStatus").textContent += "无可用 WB 编号或凭据目录不可读，请检查目录或手动填写凭据名。";
         showAlert("账号已添加：" + (data.savedAs || ""), true);
         refreshActive();
       } else if (status === "expired") {

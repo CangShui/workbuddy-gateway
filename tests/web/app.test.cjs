@@ -2006,13 +2006,13 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
   const f = fixture(async (url, options) => {
     const method = (options && options.method) || "GET";
     calls.push(method + " " + url);
-    if (url === "/admin/api/account-add" && method === "GET") return response(200, {defaultFile: "workbuddy4.json"});
+    if (url === "/admin/api/account-add" && method === "GET") return response(200, {defaultFile: "WB004.json"});
     if (url === "/admin/api/account-add" && method === "POST") {
-      return response(200, {id: "login-abc", site: "cn", file: "workbuddy4.json", status: "pending",
+      return response(200, {id: "login-abc", site: "cn", file: "WB004.json", status: "pending",
         authUrl: "https://example.test/auth?state=x", qrPng: "data:image/png;base64,AAAA"});
     }
     if (url.indexOf("/admin/api/account-add?id=") === 0) {
-      return response(200, {id: "login-abc", status: "done", savedAs: "workbuddy4.json", defaultFile: "workbuddy5.json"});
+      return response(200, {id: "login-abc", status: "done", savedAs: "WB004.json", defaultFile: "WB005.json"});
     }
     if (url === "/admin/api/account-cancel") return response(200, {cancelled: true});
     if (url === "/admin/api/account-delete") {
@@ -2030,7 +2030,7 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
   assert(row.includes('data-account-delete="' + accountPath + '"'), "删除按钮应保留账号行的完整路径");
 
   await f.review.openAddAccount();
-  assert.equal(f.element("addFile").value, "workbuddy4.json");
+  assert.equal(f.element("addFile").value, "WB004.json");
   assert(!f.element("addFile").value.includes("/"), "默认名不能含路径");
 
   await f.review.startAddAccount();
@@ -2040,8 +2040,8 @@ test("账号池：添加账号表单复用登录流程，每行可删除凭据",
 
   await f.review.pollAddAccount(true);
   assert.equal(f.review.state.addAccountId, "", "完成后必须清空会话，避免继续轮询");
-  assert.match(f.element("addAccountStatus").textContent, /workbuddy4\.json/);
-  assert.equal(f.element("addFile").value, "workbuddy5.json", "登录成功后必须自动切换到下一个可用凭据名");
+  assert.match(f.element("addAccountStatus").textContent, /WB004\.json/);
+  assert.equal(f.element("addFile").value, "WB005.json", "登录成功后必须自动切换到下一个可用凭据名");
   assert.equal(f.element("addAccountLink").textContent, "", "登录成功后应清除旧链接");
   assert(f.element("addAccountResult").classList.contains("hidden"), "登录成功后应隐藏上一轮二维码");
   assert(calls.some(c => c.indexOf("GET /admin/api/status") === 0), "登录成功后应刷新账号池");

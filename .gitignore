@@ -1,5 +1,6 @@
 # 凭据与敏感数据（切勿提交！）
 workbuddy*.json
+[Ww][Bb][0-9][0-9][0-9].json
 workbuddy-console.json
 last-*.json
 *.json.bak
