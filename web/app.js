@@ -1568,6 +1568,7 @@
     if (!button) return;
     var id = button.getAttribute("data-account-checkin");
     if (!id || button.disabled || manualCheckins.has(id)) return;
+    var originalLabel = button.textContent;
     manualCheckins.add(id);
     button.disabled = true;
     button.textContent = "签到中…";
@@ -1578,7 +1579,7 @@
       showAlert(err.detail || "签到结果未确认，请刷新查看", false);
     }).finally(function () {
       manualCheckins.delete(id);
-      button.textContent = "未签";
+      button.textContent = originalLabel;
       button.disabled = false;
       state.policyVersion++;
       return refreshActive();
@@ -1616,17 +1617,17 @@
       status = hour * 60 + minute >= 570 ? "missed" : "pending";
       message = status === "missed" ? "今日窗口已过，不补签" : "等待北京时间今天的随机计划";
     }
-    var labels = {pending: "待签", running: "待签", success: "已签", failed: "失败", missed: "未签", unknown: "未知"};
+    var labels = {pending: "待签", running: "签到中…", success: "已签", failed: "失败", missed: "未签", unknown: "未知"};
     var styles = {success: "ok", missed: "warn", failed: "danger", unknown: "warn"};
     var detail = "北京时间 " + today + " · " + message;
     if (c.date === today && c.nextAt) {
       detail += " · 计划 " + new Date(c.nextAt * 1000).toLocaleString("zh-CN", {timeZone: "Asia/Shanghai", hour12: false});
     }
-    if (status === "missed" && c.date === today && c.manualId) {
+    if ((status === "pending" || status === "missed") && c.date === today && c.manualId) {
       var busy = manualCheckins.has(c.manualId);
       return '<button type="button" class="badge warn checkin-action" data-account-checkin="' + esc(c.manualId) +
         '" title="' + esc(detail + " · 点击手动签到") + '" aria-label="' + esc((a.path || "") + " 手动签到") +
-        '"' + (busy ? " disabled" : "") + '>' + (busy ? "签到中…" : "未签") + '</button>';
+        '"' + (busy ? " disabled" : "") + '>' + (busy ? "签到中…" : labels[status]) + '</button>';
     }
     return '<span class="badge ' + (styles[status] || "") + '" title="' + esc(detail) + '">' +
       (labels[status] || "未知") + '</span>';

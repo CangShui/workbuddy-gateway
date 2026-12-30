@@ -399,7 +399,7 @@ test("账号池签到列展示北京时间当天状态，移除免费模型列�
   const clock = Date.parse("2026-10-25T08:20:00+08:00");
   const f = fixture(undefined, new Map(), clock);
   const account = {path: "synthetic.json", state: "active", freeModels: 987654};
-  for (const [status, text] of [["pending", "待签"], ["running", "待签"], ["success", "已签"],
+  for (const [status, text] of [["pending", "待签"], ["running", "签到中"], ["success", "已签"],
     ["failed", "失败"], ["missed", "未签"], ["unknown", "未知"]]) {
     f.review.renderAccounts([{...account, checkin: {date: "2026-10-25", status,
       message: '<img src=x onerror="bad">', nextAt: Date.parse("2026-10-25T09:45:00+08:00") / 1000}}]);
@@ -426,7 +426,7 @@ test("账号池签到列展示北京时间当天状态，移除免费模型列�
   audit("账号池签到列通过", {beijing_day: true, statuses: 6, private_errors_escaped: true, free_model_column_removed: true});
 });
 
-test("手动签到仅允许当天未签，连点只提交一次，已签为静态标签", async () => {
+test("当天待签和未签均可点击，连点只提交一次，执行中和已签不可点击", async () => {
   const calls = [], id = "a".repeat(64);
   const f = fixture(async (url, options) => {
     if (url === "/admin/api/account-checkin") {
@@ -440,11 +440,15 @@ test("手动签到仅允许当天未签，连点只提交一次，已签为静�
     return cells(f.element("accountsTable").innerHTML)[11];
   };
   assert.match(render("missed"), /<button .*class="badge warn checkin-action" .*data-account-checkin=.*>未签<\/button>/);
-  const button = {getAttribute: () => id};
+  assert.match(render("pending"), /<button .*class="badge warn checkin-action" .*data-account-checkin=.*>待签<\/button>/);
+  assert.doesNotMatch(render("running"), /<button/);
+  assert.doesNotMatch(render("pending", "2026-10-24"), /<button/);
+  const button = {getAttribute: () => id, textContent: "待签"};
   const click = () => f.review.accountRowActions({target: {closest: sel => sel === "[data-account-checkin]" ? button : null}});
   const pending = click();
   click();
   assert.match(render("missed"), /disabled>签到中/);
+  assert.match(render("pending"), /disabled>签到中/);
   await pending;
   assert.deepEqual(calls, [["POST", id]]);
   assert.match(render("success"), /<span class="badge ok" .*已签<\/span>/);

@@ -200,13 +200,33 @@ func TestCheckinRestartDoesNotReplayFailuresOrInterruptedRequests(t *testing.T) 
 	}
 }
 
+func TestCheckinManualPending(t *testing.T) {
+	s, now, target := checkinFixture(t)
+	targets := []checkinTarget{target}
+	s.planAndClaim(*now, targets, true)
+	view := s.view(target, *now)
+	if view.Status != "pending" || view.ManualID == "" || view.NextAt <= now.Unix() || strings.Contains(view.Message, "已过") {
+		t.Fatalf("pending action or schedule missing: %+v", view)
+	}
+	job, _, err := s.claimManual(view.ManualID, targets)
+	if err != nil || job.attempt != 1 {
+		t.Fatalf("early check-in: %v", err)
+	}
+	s.perform = func(context.Context, *Account, string) (string, error) { return "ok", nil }
+	s.runJob(context.Background(), job)
+	*now = time.Unix(view.NextAt, 0).In(checkinZone)
+	if len(s.planAndClaim(*now, targets, false)) != 0 || s.view(target, *now).Status != "success" {
+		t.Fatal("scheduled check-in replayed after manual success")
+	}
+	if _, _, err := s.claimManual(view.ManualID, targets); err == nil {
+		t.Fatal("replayed pending button")
+	}
+}
+
 func TestCheckinManual(t *testing.T) {
 	s, now, target := checkinFixture(t)
 	targets := []checkinTarget{target}
 	s.planAndClaim(*now, targets, true)
-	if s.view(target, *now).ManualID != "" {
-		t.Fatal("pending account exposed button")
-	}
 	*now = checkinAt(16, 0)
 	s.planAndClaim(*now, targets, false)
 	id := s.view(target, *now).ManualID

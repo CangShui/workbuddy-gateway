@@ -593,7 +593,10 @@ func (s *dailyCheckinScheduler) run(ctx context.Context) {
 // Bind the button to one account, Beijing day and attempt count. Replaying an
 // old click cannot claim another attempt even when the activity was inactive.
 func manualCheckinID(target checkinTarget, day string, p *checkinRecord) string {
-	if !target.eligible || p == nil || p.Status != "missed" || p.Attempts >= 2 {
+	if !target.eligible || p == nil || p.Attempts >= 2 {
+		return ""
+	}
+	if p.Status != "missed" && !(p.Status == "pending" && p.Attempts == 0) {
 		return ""
 	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%d", target.key, day, p.Attempts))))
@@ -669,7 +672,7 @@ func (s *dailyCheckinScheduler) view(target checkinTarget, now time.Time) checki
 		if p := s.doc.Plans[target.key]; p != nil {
 			out.Status, out.Attempts, out.LastAt, out.Message = p.Status, p.Attempts, p.LastAt/1000, p.Message
 			out.ManualID = manualCheckinID(target, out.Date, p)
-			if out.ManualID != "" && p.Attempts == 0 {
+			if out.ManualID != "" && p.Status == "missed" && p.Attempts == 0 {
 				out.Message = "今日自动签到时间已过，可手动签到"
 			}
 			if p.Status == "pending" && p.Attempts == 0 {
