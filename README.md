@@ -1,4 +1,5 @@
 # WorkBuddy Local Gateway
+<img width="2501" height="1845" alt="image" src="https://github.com/user-attachments/assets/b750b61c-050a-4180-803f-3f4eb2666e35" />
 
 纯 Go、零 CGO 依赖的跨平台单二进制网关，支持国内站与国际站、多账号调度、OpenAI / Anthropic 协议及可选网页控制台。
 
